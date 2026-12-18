@@ -52,6 +52,8 @@ qt_add_executable(GitDeskQt
     src/DiffView.cpp
     src/CloneDialog.h
     src/CloneDialog.cpp
+    src/CommitHeader.h
+    src/CommitHeader.cpp
     src/GitConfigDialog.h
     src/GitConfigDialog.cpp
     src/Hosting.h

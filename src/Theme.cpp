@@ -93,6 +93,12 @@ QListWidget::item:hover:!selected { background: @hover@; }
 
 #changesHeader { background: @header@; border-bottom: 1px solid @border@; }
 #opBanner { background: @header@; border-bottom: 1px solid @border@; border-left: 3px solid @warning@; }
+#commitHeader { background: @panel@; border-bottom: 1px solid @border@; }
+#commitSubject { font-size: 12.5pt; font-weight: 600; }
+#commitBody { color: @text@; }
+#commitSha { font-family: "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace; color: @muted@; }
+QToolButton#linkButton { background: transparent; border: none; color: @accent@; padding: 0 2px; }
+QToolButton#linkButton:hover { text-decoration: underline; }
 #commitPanel { background: @header@; border-top: 1px solid @border@; }
 #sectionLabel { color: @muted@; font-weight: 600; }
 

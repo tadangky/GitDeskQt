@@ -26,6 +26,7 @@ class QSplitter;
 class QStackedWidget;
 class QTabWidget;
 class QToolButton;
+class CommitHeader;
 class DiffView;
 class GitRunner;
 class HeaderButton;
@@ -184,6 +185,7 @@ private:
     QListWidget *m_commitFiles = nullptr;
 
     DiffView *m_diff = nullptr;
+    CommitHeader *m_commitHeader = nullptr;
     QLabel *m_statusLabel = nullptr;
     QProgressBar *m_busy = nullptr;
 

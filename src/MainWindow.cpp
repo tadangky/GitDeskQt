@@ -1,6 +1,7 @@
 #include "MainWindow.h"
 
 #include "CloneDialog.h"
+#include "CommitHeader.h"
 #include "DiffView.h"
 #include "GitConfigDialog.h"
 #include "Hosting.h"
@@ -541,6 +542,7 @@ void MainWindow::setupUi()
     m_tabs->addTab(changesPage, tr("Changes"));
     m_tabs->addTab(m_historySplitter, tr("History"));
     connect(m_tabs, &QTabWidget::currentChanged, this, [this](int i) {
+        m_commitHeader->setVisible(i == 1 && !m_selectedCommit.isEmpty() && !m_historyList->selectedItems().isEmpty());
         if (i == 0)
             showChangeDiff(currentChangeIndex(), false);
         else
@@ -560,7 +562,25 @@ void MainWindow::setupUi()
     m_mainSplitter = new QSplitter(Qt::Horizontal);
     m_mainSplitter->setChildrenCollapsible(false);
     m_mainSplitter->addWidget(m_tabs);
-    m_mainSplitter->addWidget(m_diff);
+    // Right side: commit summary (History tab only) above the diff.
+    auto *rightPane = new QWidget;
+    auto *rv = new QVBoxLayout(rightPane);
+    rv->setContentsMargins(0, 0, 0, 0);
+    rv->setSpacing(0);
+    m_commitHeader = new CommitHeader;
+    m_commitHeader->hide();
+    connect(m_commitHeader, &CommitHeader::parentClicked, this, [this](const QString &sha) {
+        for (int i = 0; i < m_historyList->count(); ++i)
+            if (m_historyList->item(i)->data(kRoleIndex).toString() == sha) {
+                m_historyList->setCurrentRow(i);
+                m_historyList->scrollToItem(m_historyList->item(i));
+                return;
+            }
+        m_statusLabel->setText(tr("%1 is older than the commits listed").arg(sha.left(8)));
+    });
+    rv->addWidget(m_commitHeader);
+    rv->addWidget(m_diff, 1);
+    m_mainSplitter->addWidget(rightPane);
     m_mainSplitter->setStretchFactor(0, 0);
     m_mainSplitter->setStretchFactor(1, 1);
     m_mainSplitter->setSizes({360, 900});
@@ -673,6 +693,7 @@ void MainWindow::loadSettings()
     restoreGeometry(s.value(QStringLiteral("geometry")).toByteArray());
     m_mainSplitter->restoreState(s.value(QStringLiteral("mainSplitter")).toByteArray());
     m_historySplitter->restoreState(s.value(QStringLiteral("historySplitter")).toByteArray());
+    m_tabs->setCurrentIndex(qBound(0, s.value(QStringLiteral("tab"), 0).toInt(), 1));
     m_repos = s.value(QStringLiteral("repositories")).toStringList();
     const QString last = s.value(QStringLiteral("lastRepository")).toString();
     if (!last.isEmpty() && m_repos.contains(last) && QDir(last).exists()) {
@@ -693,6 +714,7 @@ void MainWindow::saveSettings()
     s.setValue(QStringLiteral("mainSplitter"), m_mainSplitter->saveState());
     s.setValue(QStringLiteral("historySplitter"), m_historySplitter->saveState());
     s.setValue(QStringLiteral("repositories"), m_repos);
+    s.setValue(QStringLiteral("tab"), m_tabs->currentIndex());
     s.setValue(QStringLiteral("lastRepository"), m_repo);
 }
 
@@ -833,6 +855,7 @@ void MainWindow::openRepository(const QString &path)
     m_changesList->clear();
     m_historyList->clear();
     m_commitFiles->clear();
+    m_commitHeader->hide();
     m_branchButton->setTitle(QStringLiteral("—"));
     m_tabs->setTabText(0, tr("Changes"));
     updateRepoButton();
@@ -1033,6 +1056,9 @@ void MainWindow::applyHistory(const QByteArray &raw)
         toSelect = m_historyList->item(0);
     if (toSelect)
         m_historyList->setCurrentItem(toSelect);
+    block.unblock();
+    if (m_tabs->currentIndex() == 1)
+        onCommitSelected(); // selection was set with signals blocked
 }
 
 // ──────────────────────────────── changes ────────────────────────────────
@@ -1458,6 +1484,7 @@ void MainWindow::onCommitSelected()
     const auto sel = m_historyList->selectedItems();
     if (sel.isEmpty()) {
         m_commitFiles->clear();
+        m_commitHeader->hide();
         m_diff->setMessage(m_commits.isEmpty() ? tr("No commits yet") : tr("Select a commit to see its changes"));
         return;
     }
@@ -1467,9 +1494,18 @@ void MainWindow::onCommitSelected()
     const quint64 token = ++m_diffToken;
     const QString repo = m_repo;
 
+    m_git->run(repo, QStringList{QStringLiteral("show")} + CommitDetails::formatArgs() + QStringList{sha, QStringLiteral("--")},
+               [this, sha, repo](const GitResult &r) {
+                   if (sha != m_selectedCommit || repo != m_repo || m_tabs->currentIndex() != 1)
+                       return;
+                   if (r.ok()) {
+                       m_commitHeader->setCommit(CommitDetails::parse(r.out));
+                       m_commitHeader->show();
+                   }
+               });
+    // The commit's changes only: the message is shown above in the commit header.
     m_git->run(repo, {QStringLiteral("show"), QStringLiteral("--no-color"), QStringLiteral("--no-ext-diff"), QStringLiteral("-M"),
-                      QStringLiteral("--diff-merges=first-parent"), QStringLiteral("--format=fuller"), QStringLiteral("--stat=200"),
-                      QStringLiteral("-p"), sha},
+                      QStringLiteral("--diff-merges=first-parent"), QStringLiteral("--format="), QStringLiteral("-p"), sha},
                [this, token, repo](const GitResult &r) {
                    if (token != m_diffToken || repo != m_repo)
                        return;
