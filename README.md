@@ -14,6 +14,10 @@ build.bat
 
 Output: `build\GitDeskQt.exe`. `windeployqt` has already been run, so the whole `build` folder can be copied anywhere and run.
 
+To make an installer, install [Inno Setup 6](https://jrsoftware.org/isdl.php) and run `build-installer.bat`.
+It builds the app and writes `dist\GitDeskQt-<version>-setup.exe`, which installs per user by
+default (no admin rights needed) and adds a Start menu entry and an uninstaller.
+
 ## Building on Linux
 
 Requires Qt **≥ 6.4**, CMake, a C++17 compiler and git.

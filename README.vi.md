@@ -14,6 +14,10 @@ build.bat
 
 Kết quả: `build\GitDeskQt.exe`. Script đã chạy windeployqt, nên copy cả thư mục `build` đi đâu cũng chạy được.
 
+Để tạo bộ cài, cài [Inno Setup 6](https://jrsoftware.org/isdl.php) rồi chạy `build-installer.bat`.
+Script build app và tạo `dist\GitDeskQt-<version>-setup.exe`; bộ cài mặc định cài cho người dùng hiện tại
+(không cần quyền admin), có mục trong Start menu và trình gỡ cài đặt.
+
 ## Build trên Linux
 
 Cần Qt **≥ 6.4**, CMake, trình biên dịch C++17 và git.
