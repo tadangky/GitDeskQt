@@ -91,6 +91,10 @@ qt_add_resources(GitDeskQt "ui_images"
 if(WIN32)
     # Embeds the icon shown by Explorer, the taskbar and shortcuts.
     target_sources(GitDeskQt PRIVATE resources/icons/gitdesk-qt.rc)
+    # Rebuild the resource when the icon changes (the .rc itself does not change).
+    set_source_files_properties(resources/icons/gitdesk-qt.rc PROPERTIES
+        OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/icons/gitdesk-qt.ico"
+    )
 endif()
 
 target_compile_definitions(GitDeskQt
