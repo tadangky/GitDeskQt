@@ -1,6 +1,7 @@
 #include "Theme.h"
 
 #include <QApplication>
+#include <QOperatingSystemVersion>
 #include <QPalette>
 #include <QStyleHints>
 
@@ -75,7 +76,7 @@ QWidget { color: @text@; }
 QMainWindow, QDialog { background: @window@; }
 
 /* ── menus: surface-container-high, 12 px corners, state-layer highlight ── */
-QMenuBar { background: @header@; border: none; padding: 3px 6px; }
+QMenuBar { background: @chrome@; border: none; padding: 3px 6px; }
 QMenuBar::item { padding: 5px 12px; border-radius: 11px; background: transparent; }
 QMenuBar::item:selected { background: @hover@; }
 QMenuBar::item:pressed { background: @selection@; }
@@ -87,7 +88,7 @@ QMenu::separator { height: 1px; background: @border@; margin: 6px 0; }
 QMenu::indicator { width: 16px; height: 16px; left: 8px; }
 
 /* ── top app bar ── */
-#topBar { background: @header@; border: none; }
+#topBar { background: @chrome@; border: none; border-bottom: 1px solid @border@; }
 #welcome { background: @window@; }
 #welcomeTitle { font-size: 24pt; font-weight: 500; }
 #welcomeSubtitle { color: @muted@; font-size: 11pt; }
@@ -216,7 +217,7 @@ PopupList QListWidget::item { padding: 8px 12px; border-radius: 10px; }
         {"@accentText@", c.accentText}, {"@selection@", c.selection}, {"@hover@", c.hover},
         {"@input@", c.input}, {"@scroll@", c.scroll}, {"@warning@", c.warning}, {"@raised@", c.raised},
         {"@outline@", c.outline}, {"@check@", c.check}, {"@accentContainer@", c.accentContainer},
-        {"@onAccentContainer@", c.onAccentContainer},
+        {"@onAccentContainer@", c.onAccentContainer}, {"@chrome@", c.chrome},
     };
     for (const auto &t : tokens)
         s.replace(QLatin1String(t.first), t.second.name());
@@ -278,6 +279,11 @@ void apply(Mode mode)
 #endif
     }
     g_colors = dark ? darkColors() : lightColors();
+    g_colors.chrome = g_colors.header;
+#ifdef Q_OS_WIN
+    if (QOperatingSystemVersion::current() < QOperatingSystemVersion::Windows11)
+        g_colors.chrome = dark ? QColor(0, 0, 0) : QColor(0xff, 0xff, 0xff); // Windows 10 title bar (measured)
+#endif
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
     static bool connected = false;

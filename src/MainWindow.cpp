@@ -906,8 +906,20 @@ void MainWindow::applyTitleBarTheme()
     // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win10 2004+), 19 = same attribute on Win10 1809–1909.
     if (FAILED(setAttr(hwnd, 20, &dark, sizeof(dark))))
         setAttr(hwnd, 19, &dark, sizeof(dark));
-    // Force a non-client repaint so the change is visible immediately.
-    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+    // Windows 11: paint the title bar in the app's own colours (ignored by Windows 10).
+    const ThemeColors &c = Theme::colors();
+    auto ref = [](const QColor &q) { return COLORREF(q.red() | (q.green() << 8) | (q.blue() << 16)); };
+    const COLORREF caption = ref(c.chrome), text = ref(c.text), border = ref(c.chrome);
+    setAttr(hwnd, 35, &caption, sizeof(caption)); // DWMWA_CAPTION_COLOR
+    setAttr(hwnd, 36, &text, sizeof(text));       // DWMWA_TEXT_COLOR
+    setAttr(hwnd, 34, &border, sizeof(border));   // DWMWA_BORDER_COLOR
+    // Force a non-client repaint so the change is visible immediately. Windows 10 only redraws the
+    // title bar on an activation change, so send one (inactive, then the real state) ourselves.
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    const bool active = GetForegroundWindow() == hwnd;
+    SendMessageW(hwnd, WM_NCACTIVATE, active ? FALSE : TRUE, 0);
+    SendMessageW(hwnd, WM_NCACTIVATE, active ? TRUE : FALSE, 0);
+    RedrawWindow(hwnd, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW);
 #endif
 }
 
