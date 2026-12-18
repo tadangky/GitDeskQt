@@ -10,62 +10,64 @@ namespace {
 Theme::Mode g_mode = Theme::Mode::System;
 ThemeColors g_colors;
 
-// Material 3 schemes generated from the app icon's indigo (seed #5B5CF0).
+// Colour schemes after GitLab's Pajamas design system (blue primary on neutral greys).
 ThemeColors darkColors()
 {
+    // GitLab Pajamas, dark mode.
     ThemeColors c;
     c.dark = true;
-    c.window = QColor(0x13, 0x13, 0x1a);           // surface
-    c.panel = QColor(0x1b, 0x1b, 0x23);            // surface-container-low
-    c.header = QColor(0x1f, 0x1f, 0x27);           // surface-container
-    c.raised = QColor(0x2a, 0x29, 0x32);           // surface-container-high
-    c.border = QColor(0x3a, 0x39, 0x45);           // outline-variant (slightly softened)
-    c.outline = QColor(0x91, 0x8f, 0x9a);          // outline
-    c.text = QColor(0xe4, 0xe1, 0xec);             // on-surface
-    c.muted = QColor(0xa9, 0xa6, 0xb6);            // on-surface-variant
-    c.accent = QColor(0xbf, 0xc1, 0xff);           // primary
-    c.accentHover = QColor(0xd2, 0xd3, 0xff);
-    c.accentText = QColor(0x22, 0x26, 0x7a);       // on-primary
-    c.accentContainer = QColor(0x3b, 0x3f, 0x98);  // primary-container
-    c.onAccentContainer = QColor(0xe0, 0xe0, 0xff);
-    c.selection = QColor(0x34, 0x35, 0x52);        // secondary-container
-    c.hover = QColor(0x26, 0x26, 0x30);            // on-surface 8 % over the panel
-    c.input = QColor(0x1b, 0x1b, 0x23);
-    c.scroll = QColor(0x46, 0x45, 0x50);
-    c.check = QColor(0x6f, 0x73, 0xf2);
-    c.success = QColor(0x7b, 0xd8, 0x8f);
-    c.danger = QColor(0xff, 0xb4, 0xab);
-    c.warning = QColor(0xf0, 0xc0, 0x5a);
-    c.info = QColor(0xa8, 0xc8, 0xff);
+    c.window = QColor(0x18, 0x17, 0x1d);           // gray-10
+    c.panel = QColor(0x1f, 0x1e, 0x24);            // gray-50
+    c.header = QColor(0x23, 0x21, 0x28);
+    c.raised = QColor(0x28, 0x27, 0x2d);           // gray-100
+    c.border = QColor(0x3a, 0x38, 0x3f);           // gray-200
+    c.outline = QColor(0x73, 0x72, 0x78);          // gray-400
+    c.text = QColor(0xec, 0xec, 0xef);             // gray-950
+    c.muted = QColor(0xbf, 0xbf, 0xc3);            // gray-700
+    c.accent = QColor(0x42, 0x8f, 0xdc);           // blue-400
+    c.accentHover = QColor(0x63, 0xa6, 0xe9);      // blue-300
+    c.accentText = QColor(0xff, 0xff, 0xff);
+    c.accentContainer = QColor(0x03, 0x34, 0x64);  // blue-900
+    c.onAccentContainer = QColor(0xcb, 0xe2, 0xf9);
+    c.selection = QColor(0x0b, 0x3a, 0x66);
+    c.hover = QColor(0x2b, 0x2a, 0x30);
+    c.input = QColor(0x18, 0x17, 0x1d);
+    c.scroll = QColor(0x53, 0x51, 0x58);
+    c.check = QColor(0x42, 0x8f, 0xdc);
+    c.success = QColor(0x2d, 0xa1, 0x60);
+    c.danger = QColor(0xec, 0x59, 0x41);
+    c.warning = QColor(0xd9, 0x95, 0x30);
+    c.info = QColor(0x63, 0xa6, 0xe9);
     return c;
 }
 
 ThemeColors lightColors()
 {
+    // GitLab Pajamas, light mode.
     ThemeColors c;
     c.dark = false;
-    c.window = QColor(0xfb, 0xf8, 0xff);           // surface
-    c.panel = QColor(0xf5, 0xf2, 0xfb);            // surface-container-low
-    c.header = QColor(0xef, 0xec, 0xf6);           // surface-container
-    c.raised = QColor(0xff, 0xff, 0xff);           // menus on white for crispness
-    c.border = QColor(0xdc, 0xd9, 0xe6);           // outline-variant (slightly softened)
-    c.outline = QColor(0x77, 0x76, 0x80);          // outline
-    c.text = QColor(0x1b, 0x1b, 0x21);             // on-surface
-    c.muted = QColor(0x5d, 0x5c, 0x6a);            // on-surface-variant
-    c.accent = QColor(0x4b, 0x50, 0xc8);           // primary
-    c.accentHover = QColor(0x3d, 0x42, 0xb4);
-    c.accentText = QColor(0xff, 0xff, 0xff);       // on-primary
-    c.accentContainer = QColor(0xe0, 0xe0, 0xff);  // primary-container
-    c.onAccentContainer = QColor(0x07, 0x0b, 0x6c);
-    c.selection = QColor(0xe2, 0xe0, 0xf9);        // secondary-container
-    c.hover = QColor(0xeb, 0xe8, 0xf3);
+    c.window = QColor(0xff, 0xff, 0xff);
+    c.panel = QColor(0xfb, 0xfa, 0xfd);            // gray-10
+    c.header = QColor(0xf6, 0xf6, 0xf8);
+    c.raised = QColor(0xff, 0xff, 0xff);
+    c.border = QColor(0xdc, 0xdc, 0xde);           // gray-100
+    c.outline = QColor(0x89, 0x88, 0x8d);          // gray-400
+    c.text = QColor(0x33, 0x32, 0x38);             // gray-900
+    c.muted = QColor(0x73, 0x72, 0x78);            // gray-500
+    c.accent = QColor(0x1f, 0x75, 0xcb);           // blue-500
+    c.accentHover = QColor(0x10, 0x68, 0xbf);      // blue-600
+    c.accentText = QColor(0xff, 0xff, 0xff);
+    c.accentContainer = QColor(0xcb, 0xe2, 0xf9);  // blue-100
+    c.onAccentContainer = QColor(0x0b, 0x5c, 0xad); // blue-700
+    c.selection = QColor(0xe9, 0xf3, 0xfc);        // blue-50
+    c.hover = QColor(0xec, 0xec, 0xef);            // gray-50
     c.input = QColor(0xff, 0xff, 0xff);
-    c.scroll = QColor(0xc9, 0xc6, 0xd3);
-    c.check = QColor(0x4b, 0x50, 0xc8);
-    c.success = QColor(0x1e, 0x7d, 0x3a);
-    c.danger = QColor(0xba, 0x1a, 0x1a);
-    c.warning = QColor(0x8a, 0x5d, 0x00);
-    c.info = QColor(0x00, 0x5f, 0xaf);
+    c.scroll = QColor(0xbf, 0xbf, 0xc3);           // gray-200
+    c.check = QColor(0x1f, 0x75, 0xcb);
+    c.success = QColor(0x10, 0x85, 0x48);          // green-500
+    c.danger = QColor(0xdd, 0x2b, 0x0e);           // red-500
+    c.warning = QColor(0xab, 0x61, 0x00);          // orange-500
+    c.info = QColor(0x1f, 0x75, 0xcb);
     return c;
 }
 
