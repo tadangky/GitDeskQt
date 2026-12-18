@@ -197,7 +197,11 @@ void DiffColors::update(const QPalette &pal)
         gutterRemoved = QColor(0xff, 0xd7, 0xd5);
         filler = QColor(0, 0, 0, 10);
     }
-    gutter = orFallback(c.header, pal.color(QPalette::Window));
+    if (c.accent.isValid()) { // hunk headers tinted with the theme's primary colour
+        hunk = c.accent;
+        hunk.setAlpha(dark ? 28 : 26);
+    }
+    gutter = orFallback(c.panel, pal.color(QPalette::Window));
     number = orFallback(c.muted, pal.color(QPalette::PlaceholderText));
     border = orFallback(c.border, pal.color(QPalette::Mid));
     text = orFallback(c.text, pal.color(QPalette::Text));

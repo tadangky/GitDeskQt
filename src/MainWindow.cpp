@@ -699,7 +699,7 @@ void MainWindow::setupUi()
     connect(m_historyList, &QListWidget::customContextMenuRequested, this, &MainWindow::historyContextMenu);
     connect(m_commitFiles, &QListWidget::itemSelectionChanged, this, &MainWindow::onCommitFileSelected);
 
-    m_tabs = new QTabWidget;
+    m_tabs = new MaterialTabWidget;
     m_tabs->setDocumentMode(true);
     m_tabs->tabBar()->setExpanding(true);
     m_tabs->addTab(changesPage, tr("Changes"));

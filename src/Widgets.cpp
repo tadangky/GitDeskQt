@@ -8,8 +8,11 @@
 #include <QLineEdit>
 #include <QMimeData>
 #include <QMouseEvent>
+#include <QRegularExpression>
+#include <QVariantAnimation>
 #include <QListWidget>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPushButton>
 #include <QScreen>
 #include <QVBoxLayout>
@@ -56,11 +59,16 @@ void HeaderButton::paintEvent(QPaintEvent *)
     p.setRenderHint(QPainter::Antialiasing);
 
     const bool hot = isEnabled() && underMouse();
-    if (isDown() || isChecked())
-        p.fillRect(rect(), c.selection);
-    else if (hot)
-        p.fillRect(rect(), c.hover);
-    p.fillRect(QRect(width() - 1, 0, 1, height()), c.border);
+    const QRectF pill = QRectF(rect()).adjusted(4, 6, -4, -6);
+    p.setPen(Qt::NoPen);
+    if (isDown() || isChecked()) {
+        p.setBrush(c.selection);
+        p.drawRoundedRect(pill, 14, 14);
+    } else if (hot) {
+        p.setBrush(c.hover);
+        p.drawRoundedRect(pill, 14, 14);
+    }
+    p.fillRect(QRect(width() - 1, height() / 4, 1, height() / 2), c.border);
 
     const QColor fg = isEnabled() ? c.text : c.muted;
     const int iconSize = 20;
@@ -245,12 +253,16 @@ void CommitDelegate::paint(QPainter *p, const QStyleOptionViewItem &opt, const Q
     const ThemeColors &c = Theme::colors();
     p->save();
     p->setRenderHint(QPainter::Antialiasing);
-    const QRect r = opt.rect;
-    if (opt.state & QStyle::State_Selected)
-        p->fillRect(r, c.selection);
-    else if (opt.state & QStyle::State_MouseOver)
-        p->fillRect(r, c.hover);
-    p->fillRect(QRect(r.left(), r.bottom(), r.width(), 1), c.border);
+    const QRect r = opt.rect.adjusted(6, 0, -6, 0);
+    const QRectF card = QRectF(r).adjusted(0, 2, 0, -2);
+    p->setPen(Qt::NoPen);
+    if (opt.state & QStyle::State_Selected) {
+        p->setBrush(c.selection);
+        p->drawRoundedRect(card, 12, 12);
+    } else if (opt.state & QStyle::State_MouseOver) {
+        p->setBrush(c.hover);
+        p->drawRoundedRect(card, 12, 12);
+    }
 
     const QString subject = idx.data(Qt::DisplayRole).toString();
     const QString author = idx.data(AuthorRole).toString();
@@ -273,10 +285,10 @@ void CommitDelegate::paint(QPainter *p, const QStyleOptionViewItem &opt, const Q
     // SHA chip
     const QRect chip(r.right() - pad - shaW, top + (fmSub.height() - fmSha.height() - 4) / 2, shaW, fmSha.height() + 4);
     QColor chipBg = c.border;
-    chipBg.setAlpha(c.dark ? 160 : 110);
+    chipBg.setAlpha(c.dark ? 170 : 140);
     p->setPen(Qt::NoPen);
     p->setBrush(chipBg);
-    p->drawRoundedRect(chip, 4, 4);
+    p->drawRoundedRect(chip, chip.height() / 2.0, chip.height() / 2.0);
     p->setFont(shaFont);
     p->setPen(c.muted);
     p->drawText(chip, Qt::AlignCenter, sha);
@@ -304,12 +316,13 @@ void CommitDelegate::paint(QPainter *p, const QStyleOptionViewItem &opt, const Q
         if (chipsLeft - w < r.left() + pad + 80)
             break;
         const QRect refChip(chipsLeft - w, line2, w, fmMeta.height());
-        QColor bg = isTag ? c.warning : c.accent;
-        bg.setAlpha(c.dark ? 60 : 40);
+        QColor bg = isTag ? c.warning : c.accentContainer;
+        if (isTag)
+            bg.setAlpha(c.dark ? 50 : 40);
         p->setPen(Qt::NoPen);
         p->setBrush(bg);
-        p->drawRoundedRect(refChip, 4, 4);
-        p->setPen(isTag ? c.warning : c.accent);
+        p->drawRoundedRect(refChip, refChip.height() / 2.0, refChip.height() / 2.0);
+        p->setPen(isTag ? c.warning : c.onAccentContainer);
         p->drawText(refChip, Qt::AlignCenter, fmMeta.elidedText(ref, Qt::ElideMiddle, w - 8));
         chipsLeft = refChip.left() - 4;
     }
@@ -533,4 +546,157 @@ void ChangesListWidget::dropEvent(QDropEvent *e)
     e->accept();
     if (!list.isEmpty() && !paths.isEmpty())
         emit filesDropped(paths, list); // receivers rebuild the list later, not inside the drag
+}
+
+// ───────────────────────────── Material tabs ─────────────────────────────
+
+MaterialTabBar::MaterialTabBar(QWidget *parent)
+    : QTabBar(parent)
+{
+    setDrawBase(false);
+    setExpanding(true);
+    setDocumentMode(true);
+    setMouseTracking(true);
+    setCursor(Qt::PointingHandCursor);
+    m_anim = new QVariantAnimation(this);
+    m_anim->setDuration(180);
+    m_anim->setEasingCurve(QEasingCurve::OutCubic);
+    connect(m_anim, &QVariantAnimation::valueChanged, this, [this](const QVariant &v) {
+        m_indicator = v.toRectF();
+        update();
+    });
+    connect(this, &QTabBar::currentChanged, this, [this](int i) {
+        const QRectF target = indicatorRect(i);
+        if (m_indicator.isNull() || !isVisible()) {
+            m_indicator = target;
+            update();
+            return;
+        }
+        m_anim->stop();
+        m_anim->setStartValue(m_indicator);
+        m_anim->setEndValue(target);
+        m_anim->start();
+    });
+}
+
+void MaterialTabBar::splitLabel(const QString &text, QString *label, QString *badge) const
+{
+    static const QRegularExpression re(QStringLiteral("^(.*\\S)\\s*\\((\\d+)\\)$"));
+    const auto m = re.match(text);
+    *label = m.hasMatch() ? m.captured(1) : text;
+    *badge = m.hasMatch() ? m.captured(2) : QString();
+}
+
+QSize MaterialTabBar::tabSizeHint(int index) const
+{
+    QString label, badge;
+    splitLabel(tabText(index), &label, &badge);
+    QFont f = font();
+    f.setWeight(QFont::DemiBold);
+    const QFontMetrics fm(f);
+    int w = fm.horizontalAdvance(label) + 48;
+    if (!badge.isEmpty())
+        w += fm.horizontalAdvance(badge) + 18;
+    return QSize(w, 46);
+}
+
+QSize MaterialTabBar::minimumTabSizeHint(int index) const
+{
+    return tabSizeHint(index);
+}
+
+QRectF MaterialTabBar::indicatorRect(int index) const
+{
+    if (index < 0 || index >= count())
+        return {};
+    const QRect r = tabRect(index);
+    QString label, badge;
+    splitLabel(tabText(index), &label, &badge);
+    QFont f = font();
+    f.setWeight(QFont::DemiBold);
+    const QFontMetrics fm(f);
+    qreal w = fm.horizontalAdvance(label);
+    if (!badge.isEmpty())
+        w += fm.horizontalAdvance(badge) + 18;
+    w = qMax<qreal>(w, 24);
+    return QRectF(r.center().x() - w / 2 + 0.5, r.bottom() - 2, w, 3);
+}
+
+void MaterialTabBar::paintEvent(QPaintEvent *)
+{
+    const ThemeColors &c = Theme::colors();
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.fillRect(rect(), c.panel);
+
+    QFont f = font();
+    f.setWeight(QFont::DemiBold);
+    QFont badgeFont = font();
+    badgeFont.setPointSizeF(font().pointSizeF() * 0.82);
+    badgeFont.setWeight(QFont::DemiBold);
+    const QFontMetrics fm(f), bfm(badgeFont);
+
+    for (int i = 0; i < count(); ++i) {
+        const QRect r = tabRect(i);
+        const bool active = i == currentIndex();
+        if (i == m_hover && isTabEnabled(i)) {
+            QColor layer = active ? c.accent : c.text;
+            layer.setAlpha(20); // 8 % state layer
+            p.fillRect(r, layer);
+        }
+        QString label, badge;
+        splitLabel(tabText(i), &label, &badge);
+        const int labelW = fm.horizontalAdvance(label);
+        const int badgeW = badge.isEmpty() ? 0 : qMax(bfm.horizontalAdvance(badge) + 10, bfm.height() + 2);
+        const int total = labelW + (badge.isEmpty() ? 0 : badgeW + 8);
+        const int x = r.center().x() - total / 2;
+        p.setFont(f);
+        p.setPen(!isTabEnabled(i) ? c.border : active ? c.accent : c.muted);
+        p.drawText(QRect(x, r.top(), labelW + 2, r.height() - 2), Qt::AlignLeft | Qt::AlignVCenter, label);
+        if (!badge.isEmpty()) {
+            const QRectF b(x + labelW + 8, r.center().y() - (bfm.height() + 2) / 2.0 - 1, badgeW, bfm.height() + 2);
+            p.setPen(Qt::NoPen);
+            p.setBrush(active ? c.accent : c.selection);
+            p.drawRoundedRect(b, b.height() / 2, b.height() / 2);
+            p.setFont(badgeFont);
+            p.setPen(active ? c.accentText : c.text);
+            p.drawText(b, Qt::AlignCenter, badge);
+        }
+    }
+
+    // Divider under the whole bar, then the active indicator on top of it.
+    p.fillRect(QRect(0, height() - 1, width(), 1), c.border);
+    QRectF ind = m_indicator.isNull() || m_anim->state() != QAbstractAnimation::Running ? indicatorRect(currentIndex()) : m_indicator;
+    if (!ind.isNull()) {
+        QPainterPath path;
+        path.addRoundedRect(ind.adjusted(0, 0, 0, 3), 3, 3); // only the top corners show
+        p.save();
+        p.setClipRect(QRectF(ind.left() - 1, ind.top(), ind.width() + 2, ind.height()));
+        p.fillPath(path, c.accent);
+        p.restore();
+    }
+}
+
+void MaterialTabBar::mouseMoveEvent(QMouseEvent *e)
+{
+    const int h = tabAt(e->position().toPoint());
+    if (h != m_hover) {
+        m_hover = h;
+        update();
+    }
+    QTabBar::mouseMoveEvent(e);
+}
+
+void MaterialTabBar::leaveEvent(QEvent *e)
+{
+    m_hover = -1;
+    update();
+    QTabBar::leaveEvent(e);
+}
+
+MaterialTabWidget::MaterialTabWidget(QWidget *parent)
+    : QTabWidget(parent)
+{
+    setTabBar(new MaterialTabBar(this));
+    setDocumentMode(true);
 }

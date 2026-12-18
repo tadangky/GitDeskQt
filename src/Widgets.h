@@ -5,6 +5,8 @@
 #include <QAbstractButton>
 #include <QFrame>
 #include <QListWidget>
+#include <QTabBar>
+#include <QTabWidget>
 #include <QStyledItemDelegate>
 
 #include <functional>
@@ -132,4 +134,36 @@ protected:
 
 private:
     QString targetList(const QPoint &pos) const;
+};
+
+// Material 3 primary tabs: fixed, equal-width tabs; label in primary when active; a 3 px indicator as
+// wide as the label (rounded top corners) that slides between tabs; full-tab hover state layer; a thin
+// divider under the bar. A trailing "(n)" in a tab's text is drawn as a count badge.
+class MaterialTabBar : public QTabBar
+{
+    Q_OBJECT
+public:
+    explicit MaterialTabBar(QWidget *parent = nullptr);
+
+protected:
+    QSize tabSizeHint(int index) const override;
+    QSize minimumTabSizeHint(int index) const override;
+    void paintEvent(QPaintEvent *e) override;
+    void mouseMoveEvent(QMouseEvent *e) override;
+    void leaveEvent(QEvent *e) override;
+
+private:
+    QRectF indicatorRect(int index) const;
+    void splitLabel(const QString &text, QString *label, QString *badge) const;
+
+    int m_hover = -1;
+    QRectF m_indicator; // animated
+    class QVariantAnimation *m_anim = nullptr;
+};
+
+class MaterialTabWidget : public QTabWidget
+{
+    Q_OBJECT
+public:
+    explicit MaterialTabWidget(QWidget *parent = nullptr);
 };
