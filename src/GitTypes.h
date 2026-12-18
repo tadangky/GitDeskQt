@@ -1,0 +1,40 @@
+#pragma once
+
+#include <QString>
+#include <QVector>
+
+// One entry of `git status --porcelain=v1` (x = index, y = worktree),
+// also reused for `--name-status` output (status letter in x).
+struct FileChange
+{
+    char x = ' ';
+    char y = ' ';
+    QString path;
+    QString origPath; // rename/copy source
+
+    bool isUntracked() const { return x == '?'; }
+    bool isConflicted() const
+    {
+        return x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D');
+    }
+    bool isNew() const { return x == '?' || x == 'A'; }
+    bool isDeleted() const { return x == 'D' || y == 'D'; }
+    bool isRenamed() const { return x == 'R' || y == 'R' || x == 'C'; }
+};
+
+struct CommitInfo
+{
+    QString sha;
+    QString shortSha;
+    QString author;
+    QString email;
+    QString date; // ISO 8601
+    QString subject;
+};
+
+namespace GitParse {
+QVector<FileChange> status(const QByteArray &raw);     // status --porcelain=v1 -z
+QVector<FileChange> nameStatus(const QByteArray &raw); // --name-status -z
+QVector<CommitInfo> log(const QByteArray &raw);        // see MainWindow::loadHistory format
+QString relativeTime(const QString &isoDate);
+} // namespace GitParse

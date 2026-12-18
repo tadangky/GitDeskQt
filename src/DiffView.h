@@ -1,0 +1,146 @@
+#pragma once
+
+#include <QAbstractScrollArea>
+#include <QColor>
+#include <QPlainTextEdit>
+#include <QVector>
+#include <QWidget>
+
+class QLabel;
+class QStackedWidget;
+class QToolButton;
+
+// Background colours shared by both diff renderers, chosen from the current palette.
+struct DiffColors
+{
+    QColor added, removed, hunk, meta;          // row backgrounds
+    QColor addedStrong, removedStrong;          // changed-word highlight
+    QColor gutterAdded, gutterRemoved, gutter;  // line-number column
+    QColor filler, number, border, text, selection;
+    void update(const QPalette &pal);
+};
+
+// Unified view: the diff text as-is, with an old/new line-number gutter.
+// Line backgrounds are painted directly (no QTextFormat per line), so large diffs stay fast.
+class UnifiedDiffView : public QPlainTextEdit
+{
+    Q_OBJECT
+public:
+    explicit UnifiedDiffView(QWidget *parent = nullptr);
+
+    void setDiff(const QString &text, bool keepScroll);
+    void clearDiff();
+
+    int gutterWidth() const;
+    void paintGutter(QPaintEvent *e);
+
+protected:
+    void paintEvent(QPaintEvent *e) override;
+    void changeEvent(QEvent *e) override;
+    void resizeEvent(QResizeEvent *e) override;
+
+private:
+    void classifyLines();
+    void layoutChildren();
+
+    QWidget *m_gutter = nullptr;
+    QVector<int> m_oldNo; // per block, 0 = none
+    QVector<int> m_newNo;
+    int m_digits = 0;
+    DiffColors m_c;
+};
+
+// Side-by-side view: old file on the left, new file on the right, removed/added runs paired row by row.
+// Custom painted with a uniform row height, so it handles huge diffs; selection is line based per side.
+class SplitDiffView : public QAbstractScrollArea
+{
+    Q_OBJECT
+public:
+    explicit SplitDiffView(QWidget *parent = nullptr);
+
+    void setDiff(const QString &text, bool keepScroll);
+    void clearDiff();
+    void copySelection() const;
+
+protected:
+    void paintEvent(QPaintEvent *e) override;
+    void resizeEvent(QResizeEvent *e) override;
+    void changeEvent(QEvent *e) override;
+    void mousePressEvent(QMouseEvent *e) override;
+    void mouseMoveEvent(QMouseEvent *e) override;
+    void mouseDoubleClickEvent(QMouseEvent *e) override;
+    void keyPressEvent(QKeyEvent *e) override;
+    void contextMenuEvent(QContextMenuEvent *e) override;
+    void scrollContentsBy(int dx, int dy) override;
+
+private:
+    enum Type : quint8 { Context, Added, Removed, Hunk, Meta, Plain, Filler };
+    struct Side
+    {
+        QString text;
+        int no = 0;          // line number, 0 = none
+        int hlStart = -1;    // changed-word highlight (character range)
+        int hlLen = 0;
+        Type type = Filler;
+    };
+    struct Row
+    {
+        Side l, r;
+        bool span = false;   // header/hunk/meta row drawn across both halves (text in l)
+    };
+
+    void build(const QString &text);
+    void updateScrollBars();
+    int rowHeight() const;
+    int numberWidth() const;
+    int rowAt(int y) const;
+    int sideAt(int x) const;
+    void paintSide(QPainter &p, const Side &s, int x, int w, int y, int rh, bool selected) const;
+
+    QVector<Row> m_rows;
+    int m_digits = 0;
+    int m_maxChars = 0;
+    int m_selSide = -1;      // 0 left, 1 right
+    int m_selAnchor = -1;
+    int m_selEnd = -1;
+    DiffColors m_c;
+};
+
+// The diff pane: a small header (+/- counts, Unified/Split switch) above the active view,
+// or a centred message when there is nothing to show.
+class DiffView : public QWidget
+{
+    Q_OBJECT
+public:
+    explicit DiffView(QWidget *parent = nullptr);
+
+    void setDiff(QString text, bool keepScroll = false);
+    void setMessage(const QString &message);
+
+    bool isSplit() const { return m_split; }
+    void setSplit(bool split);
+
+signals:
+    void splitChanged(bool split);
+
+protected:
+    void changeEvent(QEvent *e) override;
+
+private:
+    void showCurrent(bool keepScroll);
+    void updateStats();
+
+    QWidget *m_header = nullptr;
+    QLabel *m_stats = nullptr;
+    QToolButton *m_unifiedBtn = nullptr;
+    QToolButton *m_splitBtn = nullptr;
+    QStackedWidget *m_stack = nullptr;
+    UnifiedDiffView *m_unified = nullptr;
+    SplitDiffView *m_splitView = nullptr;
+    QLabel *m_message = nullptr;
+    QString m_text;
+    bool m_hasDiff = false;
+    bool m_split = false;
+    int m_added = 0;
+    int m_removed = 0;
+};

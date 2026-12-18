@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=GitDesk Qt
+GenericName=Git Client
+Comment=Lightweight native Git client
+Exec=GitDeskQt
+Icon=applications-development
+Terminal=false
+Categories=Development;RevisionControl;Qt;
+Keywords=git;version control;
+StartupWMClass=GitDeskQt

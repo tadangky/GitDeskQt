@@ -1,0 +1,110 @@
+# GitDesk Qt
+
+**English** | [Tiếng Việt](README.vi.md)
+
+A lightweight Git client written in C++ with Qt 6 Widgets. It runs on **Windows and Linux** and also builds on macOS.
+Every operation calls the `git` command line asynchronously through `QProcess`, so the UI never freezes.
+With a repository open it uses about 45–50 MB of RAM.
+
+## Building on Windows (Qt 6.12 MinGW in C:\Qt)
+
+```
+build.bat
+```
+
+Output: `build\GitDeskQt.exe`. `windeployqt` has already been run, so the whole `build` folder can be copied anywhere and run.
+
+## Building on Linux
+
+Requires Qt **≥ 6.4**, CMake, a C++17 compiler and git.
+
+```bash
+# Ubuntu 24.04+ / Debian 12+
+sudo apt install build-essential cmake ninja-build qt6-base-dev git qtkeychain-qt6-dev
+# Fedora
+sudo dnf install gcc-c++ cmake ninja-build qt6-qtbase-devel git qtkeychain-qt6-devel
+# Arch
+sudo pacman -S base-devel cmake ninja qt6-base git qtkeychain-qt6
+
+chmod +x build.sh
+./build.sh
+./build-linux/GitDeskQt
+
+# (optional) install system-wide and add it to the application menu
+sudo cmake --install build-linux
+```
+
+If your distribution ships a Qt older than 6.4 (e.g. Ubuntu 22.04), install Qt with the Qt Online Installer and run:
+`QT_DIR=~/Qt/6.12.0/gcc_64 ./build.sh`
+
+On Linux, "Open in terminal" tries `$TERMINAL`, x-terminal-emulator, gnome-terminal, konsole,
+xfce4-terminal, kitty, alacritty, tilix and xterm in that order. Discarded new files go to the desktop Trash.
+
+Without the QtKeychain package, CMake downloads QtKeychain 0.14.0 (checked against a pinned SHA-256)
+and builds it; that also needs `pkg-config` and libsecret (`libsecret-1-dev`). On Windows this happens
+automatically on the first `build.bat`.
+
+## Features
+
+- Top bar: repository and branch pickers (popups with a filter box) and a smart sync button
+  (Add remote / Publish branch / Pull ↓n / Push ↑n / Fetch, with "Last fetched …")
+- **Changes** tab: changed files with checkboxes; commit only the checked files (Ctrl+Enter);
+  discard (new files go to the Trash / Recycle Bin); add to .gitignore
+- **History** tab: the latest 500 commits with their files and diffs; copy SHA, revert, create a branch from a commit
+- Diff: **Unified** or **Split** (side by side) view, switched with the header buttons or Ctrl+Shift+D.
+  Split view pairs removed and added lines and highlights the part of the line that changed.
+  The diff pane shows old and new line numbers and +/− counts.
+- Branches: switch, create, delete, merge, check out a remote branch; stash / pop
+- Light, dark or system theme (View → Theme); the Windows title bar follows the theme
+- Refreshes automatically when the window regains focus (F5 to refresh manually)
+- **GitHub / GitLab accounts** (File → Accounts…), including self-hosted GitHub Enterprise / GitLab,
+  connected with a personal access token. The token is stored only in the system credential store
+  (Windows Credential Manager, Secret Service / KWallet, macOS Keychain) via QtKeychain and is used for
+  clone / fetch / pull / push over HTTPS to that host. With an account you can pick a repository to clone,
+  publish a local repository (creates it on the server, adds `origin`, pushes), open the repository in the
+  browser (Ctrl+Shift+G) and start a pull / merge request for the current branch (Ctrl+R).
+- Git settings editor for the whole computer (File → Git settings for this computer…, Ctrl+,) and per repository
+  (Repository → Repository git settings…): name/email, line endings, pull strategy, plus any other key
+
+## Where data is stored
+
+The repository list, last opened repository, theme and window layout are kept in an INI file:
+
+- Windows: `%APPDATA%\GitDeskQt\GitDesk Qt.ini`
+- Linux: `~/.config/GitDeskQt/GitDesk Qt.ini`
+
+File → Open app settings folder opens it. Set `GITDESK_CONFIG_DIR` to use another folder (handy for testing).
+
+## Limitations
+
+- Pull / merge requests are created and reviewed in the browser; there is no in-app PR list yet.
+- Hosts without a connected account use git's own credential helper (Git Credential Manager, an SSH key, …).
+- No line/hunk staging, conflict-resolution UI, rebase, cherry-pick, amend or tags yet.
+- No syntax highlighting or image diffs.
+
+## Security notes
+
+- Tokens never go into the settings file, environment variables or command lines. When git needs credentials
+  for a connected host it runs this executable as `GIT_ASKPASS`; it reads the token from the credential store
+  and answers only for `https://` URLs of exactly that host.
+- API calls go only to `https://<account host>`, and redirects to other hosts are not followed.
+- Opening a script or executable from a repository asks for confirmation first.
+- Like any git client, opening a repository runs git in it: only add folders you trust
+  (a repository's `.git/config` and hooks can run commands).
+
+## Layout
+
+| File | Purpose |
+|---|---|
+| `src/GitRunner.*` | Runs git asynchronously, passes pathspecs over stdin |
+| `src/GitTypes.*` | Parses `status -z`, `log` and `--name-status -z` output |
+| `src/Theme.*` | Light/dark palettes and the stylesheet |
+| `src/Icons.*` | Vector icons painted with QPainter (no image files) |
+| `src/Widgets.*` | HeaderButton, PopupList, delegates for the commit and file lists |
+| `src/DiffView.*` | Diff pane: unified view (QPlainTextEdit plus gutter) and custom-painted split view |
+| `src/CloneDialog.*` | Clone dialog |
+| `src/GitConfigDialog.*` | Global / per-repository git config editor |
+| `src/Hosting.*` | Accounts (QtKeychain), GitHub / GitLab REST calls, askpass helper |
+| `src/HostingDialogs.*` | Accounts, repository picker, publish dialogs |
+| `src/MainWindow.*` | Main window and workflows |
+| `packaging/linux/` | `.desktop` file for the Linux application menu |

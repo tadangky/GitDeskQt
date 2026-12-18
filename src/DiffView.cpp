@@ -1,0 +1,867 @@
+#include "DiffView.h"
+
+#include "Theme.h"
+
+#include <QApplication>
+#include <QClipboard>
+#include <QContextMenuEvent>
+#include <QEvent>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QMenu>
+#include <QPainter>
+#include <QRegularExpression>
+#include <QScrollBar>
+#include <QStackedWidget>
+#include <QTextBlock>
+#include <QToolButton>
+#include <QVBoxLayout>
+
+static constexpr qsizetype kMaxDiffChars = 4 * 1024 * 1024;
+
+namespace {
+
+enum LineType { LtContext = 0, LtAdded, LtRemoved, LtHunk, LtMeta };
+
+const QRegularExpression &hunkRe()
+{
+    static const QRegularExpression re(QStringLiteral("^@@ -(\\d+)(?:,\\d+)? \\+(\\d+)"));
+    return re;
+}
+
+bool isFileHeader(const QString &t)
+{
+    return t.startsWith(QLatin1String("diff ")) || t.startsWith(QLatin1String("new file:"));
+}
+
+// Header lines between "diff --git" and the first hunk.
+bool isMetaLine(const QString &t)
+{
+    static const char *const prefixes[] = {"+++ ", "--- ", "index ", "new file mode", "deleted file mode", "similarity ",
+                                           "dissimilarity ", "rename ", "copy ", "old mode", "new mode", "Binary files"};
+    for (const char *p : prefixes)
+        if (t.startsWith(QLatin1String(p)))
+            return true;
+    return false;
+}
+
+QFont monoFont()
+{
+    QFont f;
+    f.setFamilies({QStringLiteral("Cascadia Mono"), QStringLiteral("Consolas"), QStringLiteral("JetBrains Mono"),
+                   QStringLiteral("DejaVu Sans Mono"), QStringLiteral("Noto Sans Mono"), QStringLiteral("Liberation Mono"),
+                   QStringLiteral("Menlo"), QStringLiteral("monospace")});
+    f.setStyleHint(QFont::Monospace);
+    f.setFixedPitch(true);
+    f.setPointSize(10);
+    return f;
+}
+
+QString expandTabs(const QString &s)
+{
+    if (!s.contains(QLatin1Char('\t')))
+        return s;
+    QString out;
+    out.reserve(s.size() + 16);
+    for (QChar ch : s) {
+        if (ch == QLatin1Char('\t')) {
+            const int n = 4 - int(out.size() % 4);
+            out.append(QString(n, QLatin1Char(' ')));
+        } else {
+            out.append(ch);
+        }
+    }
+    return out;
+}
+
+QColor orFallback(const QColor &c, const QColor &fallback)
+{
+    return c.isValid() ? c : fallback;
+}
+
+class Gutter : public QWidget
+{
+public:
+    explicit Gutter(UnifiedDiffView *v)
+        : QWidget(v)
+        , m_view(v)
+    {
+    }
+    QSize sizeHint() const override { return QSize(m_view->gutterWidth(), 0); }
+
+protected:
+    void paintEvent(QPaintEvent *e) override { m_view->paintGutter(e); }
+
+private:
+    UnifiedDiffView *m_view;
+};
+
+} // namespace
+
+// ───────────────────────────── colours ─────────────────────────────
+
+void DiffColors::update(const QPalette &pal)
+{
+    const ThemeColors &c = Theme::colors();
+    const bool dark = pal.color(QPalette::Base).lightness() < 128;
+    if (dark) {
+        added = QColor(46, 160, 67, 46);
+        removed = QColor(248, 81, 73, 46);
+        hunk = QColor(56, 139, 253, 34);
+        meta = QColor(110, 118, 129, 30);
+        addedStrong = QColor(46, 160, 67, 115);
+        removedStrong = QColor(248, 81, 73, 115);
+        gutterAdded = QColor(46, 160, 67, 80);
+        gutterRemoved = QColor(248, 81, 73, 80);
+        filler = QColor(255, 255, 255, 9);
+    } else {
+        added = QColor(0xe6, 0xff, 0xec);
+        removed = QColor(0xff, 0xeb, 0xe9);
+        hunk = QColor(0xdd, 0xf4, 0xff);
+        meta = QColor(0xf3, 0xf5, 0xf8);
+        addedStrong = QColor(0xab, 0xf2, 0xbc);
+        removedStrong = QColor(0xff, 0xc1, 0xbd);
+        gutterAdded = QColor(0xcc, 0xff, 0xd8);
+        gutterRemoved = QColor(0xff, 0xd7, 0xd5);
+        filler = QColor(0, 0, 0, 10);
+    }
+    gutter = orFallback(c.header, pal.color(QPalette::Window));
+    number = orFallback(c.muted, pal.color(QPalette::PlaceholderText));
+    border = orFallback(c.border, pal.color(QPalette::Mid));
+    text = orFallback(c.text, pal.color(QPalette::Text));
+    selection = orFallback(c.accent, pal.color(QPalette::Highlight));
+    selection.setAlpha(dark ? 70 : 50);
+}
+
+// ───────────────────────────── unified ─────────────────────────────
+
+UnifiedDiffView::UnifiedDiffView(QWidget *parent)
+    : QPlainTextEdit(parent)
+{
+    setReadOnly(true);
+    setUndoRedoEnabled(false);
+    setLineWrapMode(QPlainTextEdit::NoWrap);
+    setFrameShape(QFrame::NoFrame);
+    setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+    const QFont f = monoFont();
+    setFont(f);
+    setTabStopDistance(QFontMetricsF(f).horizontalAdvance(QLatin1Char(' ')) * 4);
+
+    m_gutter = new Gutter(this);
+    connect(this, &QPlainTextEdit::updateRequest, this, [this](const QRect &r, int dy) {
+        if (dy)
+            m_gutter->scroll(0, dy);
+        else
+            m_gutter->update(0, r.y(), m_gutter->width(), r.height());
+    });
+    m_c.update(palette());
+    layoutChildren();
+}
+
+void UnifiedDiffView::clearDiff()
+{
+    m_oldNo.clear();
+    m_newNo.clear();
+    m_digits = 0;
+    setPlainText(QString());
+    layoutChildren();
+}
+
+void UnifiedDiffView::setDiff(const QString &text, bool keepScroll)
+{
+    const int h = horizontalScrollBar()->value();
+    const int v = verticalScrollBar()->value();
+    setPlainText(text);
+    classifyLines();
+    layoutChildren();
+    if (keepScroll) {
+        horizontalScrollBar()->setValue(h);
+        verticalScrollBar()->setValue(v);
+    }
+    viewport()->update();
+    m_gutter->update();
+}
+
+void UnifiedDiffView::classifyLines()
+{
+    const int n = document()->blockCount();
+    m_oldNo.fill(0, n);
+    m_newNo.fill(0, n);
+    int oldNo = 0, newNo = 0, maxNo = 0;
+    bool inHunk = false;
+    int i = 0;
+    for (QTextBlock b = document()->begin(); b.isValid(); b = b.next(), ++i) {
+        const QString t = b.text();
+        LineType type = LtContext;
+        if (isFileHeader(t)) {
+            type = LtMeta;
+            inHunk = false;
+        } else if (t.startsWith(QLatin1String("@@"))) {
+            type = LtHunk;
+            const auto m = hunkRe().match(t);
+            inHunk = m.hasMatch();
+            if (inHunk) {
+                oldNo = m.captured(1).toInt();
+                newNo = m.captured(2).toInt();
+            }
+        } else if (inHunk) {
+            if (t.startsWith(QLatin1Char('+'))) {
+                type = LtAdded;
+                m_newNo[i] = newNo++;
+            } else if (t.startsWith(QLatin1Char('-'))) {
+                type = LtRemoved;
+                m_oldNo[i] = oldNo++;
+            } else if (!t.startsWith(QLatin1Char('\\'))) {
+                m_oldNo[i] = oldNo++;
+                m_newNo[i] = newNo++;
+            }
+            maxNo = qMax(maxNo, qMax(oldNo, newNo));
+        } else if (isMetaLine(t)) {
+            type = LtMeta;
+        }
+        b.setUserState(type);
+    }
+    m_digits = maxNo > 0 ? qMax(3, int(QString::number(maxNo).size())) : 0;
+}
+
+int UnifiedDiffView::gutterWidth() const
+{
+    if (m_digits == 0)
+        return 0;
+    const int cw = fontMetrics().horizontalAdvance(QLatin1Char('9'));
+    return cw * m_digits * 2 + 28;
+}
+
+void UnifiedDiffView::layoutChildren()
+{
+    const int gw = gutterWidth();
+    setViewportMargins(gw, 0, 0, 0);
+    const QRect cr = contentsRect();
+    m_gutter->setGeometry(cr.left(), cr.top(), gw, cr.height());
+    m_gutter->setVisible(gw > 0);
+}
+
+void UnifiedDiffView::resizeEvent(QResizeEvent *e)
+{
+    QPlainTextEdit::resizeEvent(e);
+    layoutChildren();
+}
+
+void UnifiedDiffView::changeEvent(QEvent *e)
+{
+    if (e->type() == QEvent::PaletteChange || e->type() == QEvent::ApplicationPaletteChange
+        || e->type() == QEvent::StyleChange)
+        m_c.update(palette());
+    QPlainTextEdit::changeEvent(e);
+}
+
+void UnifiedDiffView::paintGutter(QPaintEvent *e)
+{
+    QPainter p(m_gutter);
+    p.fillRect(e->rect(), m_c.gutter);
+    p.setFont(font());
+    const int w = m_gutter->width();
+    const int half = (w - 4) / 2;
+    const QPointF off = contentOffset();
+    for (QTextBlock b = firstVisibleBlock(); b.isValid(); b = b.next()) {
+        const QRectF r = blockBoundingGeometry(b).translated(off);
+        if (r.top() > e->rect().bottom())
+            break;
+        const int type = b.userState();
+        const QRect row(0, int(r.top()), w, int(r.height()));
+        if (type == LtAdded)
+            p.fillRect(row, m_c.gutterAdded);
+        else if (type == LtRemoved)
+            p.fillRect(row, m_c.gutterRemoved);
+        else if (type == LtHunk)
+            p.fillRect(row, m_c.hunk);
+        else if (type == LtMeta)
+            p.fillRect(row, m_c.meta);
+        const int i = b.blockNumber();
+        if (i < m_oldNo.size()) {
+            p.setPen(m_c.number);
+            if (m_oldNo[i])
+                p.drawText(QRect(0, row.top(), half - 6, row.height()), Qt::AlignRight | Qt::AlignVCenter, QString::number(m_oldNo[i]));
+            if (m_newNo[i])
+                p.drawText(QRect(half, row.top(), half - 6, row.height()), Qt::AlignRight | Qt::AlignVCenter, QString::number(m_newNo[i]));
+        }
+    }
+    p.fillRect(QRect(w - 1, e->rect().top(), 1, e->rect().height()), m_c.border);
+}
+
+void UnifiedDiffView::paintEvent(QPaintEvent *e)
+{
+    if (m_digits > 0 || document()->blockCount() > 1) {
+        QPainter p(viewport());
+        const QPointF off = contentOffset();
+        const qreal width = viewport()->width();
+        const int bottom = e->rect().bottom();
+        for (QTextBlock b = firstVisibleBlock(); b.isValid(); b = b.next()) {
+            const QRectF r = blockBoundingGeometry(b).translated(off);
+            if (r.top() > bottom)
+                break;
+            const QColor *bg = nullptr;
+            switch (b.userState()) {
+            case LtAdded: bg = &m_c.added; break;
+            case LtRemoved: bg = &m_c.removed; break;
+            case LtHunk: bg = &m_c.hunk; break;
+            case LtMeta: bg = &m_c.meta; break;
+            default: break;
+            }
+            if (bg)
+                p.fillRect(QRectF(0, r.top(), width, r.height()), *bg);
+        }
+    }
+    QPlainTextEdit::paintEvent(e);
+}
+
+// ───────────────────────────── split ─────────────────────────────
+
+SplitDiffView::SplitDiffView(QWidget *parent)
+    : QAbstractScrollArea(parent)
+{
+    setFrameShape(QFrame::NoFrame);
+    setFocusPolicy(Qt::StrongFocus);
+    viewport()->setCursor(Qt::IBeamCursor);
+    setFont(monoFont());
+    m_c.update(palette());
+}
+
+void SplitDiffView::clearDiff()
+{
+    m_rows.clear();
+    m_rows.squeeze();
+    m_digits = 0;
+    m_maxChars = 0;
+    m_selSide = m_selAnchor = m_selEnd = -1;
+    updateScrollBars();
+    viewport()->update();
+}
+
+void SplitDiffView::setDiff(const QString &text, bool keepScroll)
+{
+    const int h = horizontalScrollBar()->value();
+    const int v = verticalScrollBar()->value();
+    build(text);
+    m_selSide = m_selAnchor = m_selEnd = -1;
+    updateScrollBars();
+    horizontalScrollBar()->setValue(keepScroll ? h : 0);
+    verticalScrollBar()->setValue(keepScroll ? v : 0);
+    viewport()->update();
+}
+
+void SplitDiffView::build(const QString &text)
+{
+    m_rows.clear();
+    m_maxChars = 0;
+    QVector<Side> dels, adds;
+    int oldNo = 0, newNo = 0, maxNo = 0;
+    bool inHunk = false;
+
+    auto noteWidth = [this](const QString &s) { m_maxChars = qMax(m_maxChars, int(s.size())); };
+    auto pushSpan = [&](const QString &t, Type type) {
+        Row row;
+        row.span = true;
+        row.l.text = expandTabs(t);
+        row.l.type = type;
+        noteWidth(row.l.text);
+        m_rows.append(row);
+    };
+    // Pair the pending removed/added run row by row; mark what changed inside each pair.
+    auto flush = [&] {
+        const qsizetype n = qMax(dels.size(), adds.size());
+        for (qsizetype i = 0; i < n; ++i) {
+            Row row;
+            if (i < dels.size())
+                row.l = dels[i];
+            if (i < adds.size())
+                row.r = adds[i];
+            if (row.l.type == Removed && row.r.type == Added) {
+                const QString &a = row.l.text, &b = row.r.text;
+                const int la = int(a.size()), lb = int(b.size());
+                int pre = 0;
+                while (pre < la && pre < lb && a[pre] == b[pre])
+                    ++pre;
+                int suf = 0;
+                while (suf < la - pre && suf < lb - pre && a[la - 1 - suf] == b[lb - 1 - suf])
+                    ++suf;
+                // Only worth marking when part of the line stayed the same.
+                if (pre + suf >= 2) {
+                    if (la - pre - suf > 0) {
+                        row.l.hlStart = pre;
+                        row.l.hlLen = la - pre - suf;
+                    }
+                    if (lb - pre - suf > 0) {
+                        row.r.hlStart = pre;
+                        row.r.hlLen = lb - pre - suf;
+                    }
+                }
+            }
+            m_rows.append(row);
+        }
+        dels.clear();
+        adds.clear();
+    };
+
+    const QStringList lines = text.split(QLatin1Char('\n'));
+    m_rows.reserve(lines.size());
+    for (const QString &t : lines) {
+        if (isFileHeader(t)) {
+            flush();
+            inHunk = false;
+            pushSpan(t, Meta);
+        } else if (t.startsWith(QLatin1String("@@"))) {
+            flush();
+            const auto m = hunkRe().match(t);
+            inHunk = m.hasMatch();
+            if (inHunk) {
+                oldNo = m.captured(1).toInt();
+                newNo = m.captured(2).toInt();
+            }
+            pushSpan(t, Hunk);
+        } else if (inHunk && t.startsWith(QLatin1Char('-'))) {
+            if (!adds.isEmpty())
+                flush();
+            Side s;
+            s.text = expandTabs(t.mid(1));
+            s.no = oldNo++;
+            s.type = Removed;
+            noteWidth(s.text);
+            dels.append(s);
+        } else if (inHunk && t.startsWith(QLatin1Char('+'))) {
+            Side s;
+            s.text = expandTabs(t.mid(1));
+            s.no = newNo++;
+            s.type = Added;
+            noteWidth(s.text);
+            adds.append(s);
+        } else if (inHunk && t.startsWith(QLatin1Char('\\'))) {
+            flush();
+            pushSpan(t, Meta); // "\ No newline at end of file"
+        } else if (inHunk) {
+            flush();
+            Row row;
+            row.l.text = expandTabs(t.mid(1));
+            row.l.no = oldNo++;
+            row.l.type = Context;
+            row.r = row.l;
+            row.r.no = newNo++;
+            noteWidth(row.l.text);
+            m_rows.append(row);
+        } else {
+            flush();
+            pushSpan(t, isMetaLine(t) ? Meta : Plain);
+        }
+        if (inHunk)
+            maxNo = qMax(maxNo, qMax(oldNo, newNo));
+    }
+    flush();
+    m_digits = maxNo > 0 ? qMax(3, int(QString::number(maxNo).size())) : 0;
+}
+
+int SplitDiffView::rowHeight() const
+{
+    return qMax(1, fontMetrics().lineSpacing() + 2);
+}
+
+int SplitDiffView::numberWidth() const
+{
+    if (m_digits == 0)
+        return 0;
+    return fontMetrics().horizontalAdvance(QLatin1Char('9')) * m_digits + 18;
+}
+
+void SplitDiffView::updateScrollBars()
+{
+    const int rh = rowHeight();
+    const int visible = qMax(1, viewport()->height() / rh);
+    verticalScrollBar()->setRange(0, qMax(0, int(m_rows.size()) - visible));
+    verticalScrollBar()->setPageStep(visible);
+    verticalScrollBar()->setSingleStep(1);
+
+    const int cw = fontMetrics().horizontalAdvance(QLatin1Char('M'));
+    const int textW = qMax(1, viewport()->width() / 2 - numberWidth() - 16);
+    horizontalScrollBar()->setRange(0, qMax(0, m_maxChars * cw + 24 - textW));
+    horizontalScrollBar()->setPageStep(textW);
+    horizontalScrollBar()->setSingleStep(cw * 3);
+}
+
+int SplitDiffView::rowAt(int y) const
+{
+    const int row = verticalScrollBar()->value() + y / rowHeight();
+    return qBound(0, row, qMax(0, int(m_rows.size()) - 1));
+}
+
+int SplitDiffView::sideAt(int x) const
+{
+    return x < viewport()->width() / 2 ? 0 : 1;
+}
+
+void SplitDiffView::paintSide(QPainter &p, const Side &s, int x, int w, int y, int rh, bool selected) const
+{
+    const int nw = numberWidth();
+    const QRect gutter(x, y, nw, rh);
+    const QRect textRect(x + nw, y, w - nw, rh);
+    switch (s.type) {
+    case Added:
+        p.fillRect(gutter, m_c.gutterAdded);
+        p.fillRect(textRect, m_c.added);
+        break;
+    case Removed:
+        p.fillRect(gutter, m_c.gutterRemoved);
+        p.fillRect(textRect, m_c.removed);
+        break;
+    case Filler: {
+        const QRect all(x, y, w, rh);
+        p.fillRect(all, m_c.filler);
+        QColor hatch = m_c.border;
+        hatch.setAlpha(110);
+        p.setBrushOrigin(0, -verticalScrollBar()->value() * rh);
+        p.fillRect(all, QBrush(hatch, Qt::BDiagPattern));
+        return;
+    }
+    default:
+        p.fillRect(gutter, m_c.gutter);
+        break;
+    }
+    if (selected)
+        p.fillRect(textRect, m_c.selection);
+
+    const QFontMetrics fm = fontMetrics();
+    const int baseline = y + (rh - fm.height()) / 2 + fm.ascent();
+    if (s.no) {
+        p.setPen(m_c.number);
+        p.drawText(QRect(x, y, nw - 8, rh), Qt::AlignRight | Qt::AlignVCenter, QString::number(s.no));
+    }
+    if (s.text.isEmpty())
+        return;
+
+    p.save();
+    p.setClipRect(textRect.adjusted(1, 0, 0, 0));
+    const int x0 = x + nw + 8 - horizontalScrollBar()->value();
+    if (s.hlStart >= 0) {
+        const int hx = x0 + fm.horizontalAdvance(s.text.left(s.hlStart));
+        const int hw = fm.horizontalAdvance(s.text.mid(s.hlStart, s.hlLen));
+        p.fillRect(QRect(hx, y + 1, hw, rh - 2), s.type == Added ? m_c.addedStrong : m_c.removedStrong);
+    }
+    // Do not shape kilobytes of text that would be clipped away anyway.
+    const int cw = qMax(1, fm.horizontalAdvance(QLatin1Char('M')));
+    const int maxChars = (horizontalScrollBar()->value() + w) / cw * 2 + 64;
+    p.setPen(m_c.text);
+    p.drawText(QPoint(x0, baseline), s.text.size() > maxChars ? s.text.left(maxChars) : s.text);
+    p.restore();
+}
+
+void SplitDiffView::paintEvent(QPaintEvent *e)
+{
+    QPainter p(viewport());
+    const ThemeColors &tc = Theme::colors();
+    p.fillRect(e->rect(), orFallback(tc.window, palette().color(QPalette::Base)));
+    p.setFont(font());
+
+    const int rh = rowHeight();
+    const int w = viewport()->width();
+    const int half = w / 2;
+    const int nw = numberWidth();
+    const int first = verticalScrollBar()->value();
+    const int selLo = qMin(m_selAnchor, m_selEnd), selHi = qMax(m_selAnchor, m_selEnd);
+    const QFontMetrics fm = fontMetrics();
+
+    int y = 0;
+    for (int i = first; i < m_rows.size() && y < viewport()->height(); ++i, y += rh) {
+        const Row &row = m_rows[i];
+        const bool sel = m_selSide >= 0 && i >= selLo && i <= selHi;
+        if (row.span) {
+            const QRect r(0, y, w, rh);
+            if (row.l.type == Hunk)
+                p.fillRect(r, m_c.hunk);
+            else if (row.l.type == Meta)
+                p.fillRect(r, m_c.meta);
+            if (sel)
+                p.fillRect(r, m_c.selection);
+            if (!row.l.text.isEmpty()) {
+                p.save();
+                p.setClipRect(r);
+                p.setPen(row.l.type == Plain ? m_c.text : m_c.number);
+                const int x0 = (nw ? nw + 8 : 10) - horizontalScrollBar()->value();
+                p.drawText(QPoint(x0, y + (rh - fm.height()) / 2 + fm.ascent()), row.l.text);
+                p.restore();
+            }
+            continue;
+        }
+        paintSide(p, row.l, 0, half, y, rh, sel && m_selSide == 0);
+        paintSide(p, row.r, half, w - half, y, rh, sel && m_selSide == 1);
+        p.fillRect(QRect(half, y, 1, rh), m_c.border);
+    }
+}
+
+void SplitDiffView::resizeEvent(QResizeEvent *e)
+{
+    QAbstractScrollArea::resizeEvent(e);
+    updateScrollBars();
+}
+
+void SplitDiffView::changeEvent(QEvent *e)
+{
+    if (e->type() == QEvent::PaletteChange || e->type() == QEvent::ApplicationPaletteChange
+        || e->type() == QEvent::StyleChange) {
+        m_c.update(palette());
+        viewport()->update();
+    } else if (e->type() == QEvent::FontChange) {
+        updateScrollBars();
+    }
+    QAbstractScrollArea::changeEvent(e);
+}
+
+void SplitDiffView::scrollContentsBy(int, int)
+{
+    viewport()->update();
+}
+
+void SplitDiffView::mousePressEvent(QMouseEvent *e)
+{
+    if (e->button() == Qt::LeftButton && !m_rows.isEmpty()) {
+        const int row = rowAt(e->position().toPoint().y());
+        const int side = sideAt(e->position().toPoint().x());
+        if ((e->modifiers() & Qt::ShiftModifier) && m_selSide == side && m_selAnchor >= 0) {
+            m_selEnd = row;
+        } else {
+            m_selSide = side;
+            m_selAnchor = m_selEnd = row;
+        }
+        viewport()->update();
+    }
+    QAbstractScrollArea::mousePressEvent(e);
+}
+
+void SplitDiffView::mouseMoveEvent(QMouseEvent *e)
+{
+    if ((e->buttons() & Qt::LeftButton) && m_selSide >= 0) {
+        const int y = e->position().toPoint().y();
+        if (y < 0)
+            verticalScrollBar()->setValue(verticalScrollBar()->value() - 1);
+        else if (y > viewport()->height())
+            verticalScrollBar()->setValue(verticalScrollBar()->value() + 1);
+        const int row = rowAt(qBound(0, y, viewport()->height() - 1));
+        if (row != m_selEnd) {
+            m_selEnd = row;
+            viewport()->update();
+        }
+    }
+    QAbstractScrollArea::mouseMoveEvent(e);
+}
+
+void SplitDiffView::mouseDoubleClickEvent(QMouseEvent *e)
+{
+    mousePressEvent(e);
+}
+
+void SplitDiffView::copySelection() const
+{
+    if (m_selSide < 0 || m_selAnchor < 0 || m_rows.isEmpty())
+        return;
+    const int lo = qMin(m_selAnchor, m_selEnd), hi = qMin(int(m_rows.size()) - 1, qMax(m_selAnchor, m_selEnd));
+    QStringList out;
+    for (int i = lo; i <= hi; ++i) {
+        const Row &row = m_rows[i];
+        const Side &s = row.span ? row.l : (m_selSide == 0 ? row.l : row.r);
+        if (s.type != Filler)
+            out << s.text;
+    }
+    QGuiApplication::clipboard()->setText(out.join(QLatin1Char('\n')));
+}
+
+void SplitDiffView::keyPressEvent(QKeyEvent *e)
+{
+    if (e->matches(QKeySequence::Copy)) {
+        copySelection();
+        return;
+    }
+    if (e->matches(QKeySequence::SelectAll) && !m_rows.isEmpty()) {
+        if (m_selSide < 0)
+            m_selSide = 1;
+        m_selAnchor = 0;
+        m_selEnd = int(m_rows.size()) - 1;
+        viewport()->update();
+        return;
+    }
+    if (e->key() == Qt::Key_Home && (e->modifiers() & Qt::ControlModifier)) {
+        verticalScrollBar()->setValue(0);
+        return;
+    }
+    if (e->key() == Qt::Key_End && (e->modifiers() & Qt::ControlModifier)) {
+        verticalScrollBar()->setValue(verticalScrollBar()->maximum());
+        return;
+    }
+    QAbstractScrollArea::keyPressEvent(e);
+}
+
+void SplitDiffView::contextMenuEvent(QContextMenuEvent *e)
+{
+    if (m_rows.isEmpty())
+        return;
+    const int side = sideAt(e->pos().x());
+    QMenu menu(this);
+    QAction *copy = menu.addAction(tr("Copy"), this, &SplitDiffView::copySelection);
+    copy->setShortcut(QKeySequence::Copy);
+    copy->setEnabled(m_selSide >= 0);
+    menu.addAction(side == 0 ? tr("Select all (old)") : tr("Select all (new)"), this, [this, side] {
+        m_selSide = side;
+        m_selAnchor = 0;
+        m_selEnd = int(m_rows.size()) - 1;
+        viewport()->update();
+    });
+    menu.exec(e->globalPos());
+}
+
+// ───────────────────────────── container ─────────────────────────────
+
+DiffView::DiffView(QWidget *parent)
+    : QWidget(parent)
+{
+    auto *v = new QVBoxLayout(this);
+    v->setContentsMargins(0, 0, 0, 0);
+    v->setSpacing(0);
+
+    m_header = new QWidget;
+    m_header->setObjectName(QStringLiteral("diffHeader"));
+    m_header->setAttribute(Qt::WA_StyledBackground);
+    auto *h = new QHBoxLayout(m_header);
+    h->setContentsMargins(12, 5, 10, 5);
+    h->setSpacing(0);
+    m_stats = new QLabel;
+    m_stats->setTextFormat(Qt::RichText);
+    h->addWidget(m_stats);
+    h->addStretch(1);
+
+    m_unifiedBtn = new QToolButton;
+    m_unifiedBtn->setObjectName(QStringLiteral("segLeft"));
+    m_unifiedBtn->setText(tr("Unified"));
+    m_splitBtn = new QToolButton;
+    m_splitBtn->setObjectName(QStringLiteral("segRight"));
+    m_splitBtn->setText(tr("Split"));
+    for (QToolButton *b : {m_unifiedBtn, m_splitBtn}) {
+        b->setCheckable(true);
+        b->setAutoExclusive(true);
+        b->setCursor(Qt::PointingHandCursor);
+        b->setFocusPolicy(Qt::NoFocus);
+        h->addWidget(b);
+    }
+    m_unifiedBtn->setToolTip(tr("Show old and new lines in one column"));
+    m_splitBtn->setToolTip(tr("Show old and new versions side by side"));
+    m_unifiedBtn->setChecked(true);
+    connect(m_unifiedBtn, &QToolButton::clicked, this, [this] { setSplit(false); });
+    connect(m_splitBtn, &QToolButton::clicked, this, [this] { setSplit(true); });
+    v->addWidget(m_header);
+
+    m_stack = new QStackedWidget;
+    m_unified = new UnifiedDiffView;
+    m_splitView = new SplitDiffView;
+    auto *msgPage = new QWidget;
+    msgPage->setObjectName(QStringLiteral("diffPage"));
+    msgPage->setAttribute(Qt::WA_StyledBackground);
+    auto *mv = new QVBoxLayout(msgPage);
+    mv->setContentsMargins(40, 20, 40, 20);
+    m_message = new QLabel;
+    m_message->setObjectName(QStringLiteral("diffMessage"));
+    m_message->setAlignment(Qt::AlignCenter);
+    m_message->setWordWrap(true);
+    m_message->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    mv->addWidget(m_message);
+    m_stack->addWidget(m_unified);
+    m_stack->addWidget(m_splitView);
+    m_stack->addWidget(msgPage);
+    v->addWidget(m_stack, 1);
+
+    setMessage(QString());
+}
+
+void DiffView::setMessage(const QString &message)
+{
+    m_text.clear();
+    m_hasDiff = false;
+    m_unified->clearDiff();
+    m_splitView->clearDiff();
+    m_added = m_removed = 0;
+    m_stats->clear();
+    m_message->setText(message);
+    m_stack->setCurrentIndex(2);
+}
+
+void DiffView::setDiff(QString text, bool keepScroll)
+{
+    text.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    while (text.endsWith(QLatin1Char('\n')))
+        text.chop(1); // no phantom numbered line at the end
+    if (m_hasDiff && text == m_text)
+        return; // unchanged: avoid flicker and keep the scroll position
+    m_text = text;
+    m_hasDiff = true;
+    showCurrent(keepScroll);
+}
+
+void DiffView::setSplit(bool split)
+{
+    m_unifiedBtn->setChecked(!split);
+    m_splitBtn->setChecked(split);
+    if (split == m_split)
+        return;
+    m_split = split;
+    if (m_hasDiff)
+        showCurrent(false);
+    emit splitChanged(split);
+}
+
+void DiffView::showCurrent(bool keepScroll)
+{
+    QString text = m_text;
+    if (text.size() > kMaxDiffChars)
+        text = text.left(kMaxDiffChars) + tr("\n\n… diff truncated (too large to display) …");
+
+    // Count changed lines for the header.
+    m_added = m_removed = 0;
+    bool inHunk = false;
+    for (QStringView line : QStringView(text).split(QLatin1Char('\n'))) {
+        if (line.startsWith(QLatin1String("diff ")))
+            inHunk = false;
+        else if (line.startsWith(QLatin1String("@@")))
+            inHunk = true;
+        else if (inHunk && line.startsWith(QLatin1Char('+')))
+            ++m_added;
+        else if (inHunk && line.startsWith(QLatin1Char('-')))
+            ++m_removed;
+    }
+    updateStats();
+
+    // Only the visible renderer holds the diff; the other one is emptied to save memory.
+    if (m_split) {
+        m_unified->clearDiff();
+        m_splitView->setDiff(text, keepScroll);
+        m_stack->setCurrentWidget(m_splitView);
+    } else {
+        m_splitView->clearDiff();
+        m_unified->setDiff(text, keepScroll);
+        m_stack->setCurrentWidget(m_unified);
+    }
+}
+
+void DiffView::changeEvent(QEvent *e)
+{
+    // Stats colours come from the theme.
+    if ((e->type() == QEvent::PaletteChange || e->type() == QEvent::ApplicationPaletteChange) && m_hasDiff)
+        updateStats();
+    QWidget::changeEvent(e);
+}
+
+void DiffView::updateStats()
+{
+    const ThemeColors &c = Theme::colors();
+    m_stats->setText(m_added || m_removed
+                         ? QStringLiteral("<span style='color:%1;font-weight:600'>+%2</span>&nbsp;&nbsp;"
+                                          "<span style='color:%3;font-weight:600'>&minus;%4</span>")
+                               .arg(orFallback(c.success, QColor(46, 160, 67)).name())
+                               .arg(m_added)
+                               .arg(orFallback(c.danger, QColor(248, 81, 73)).name())
+                               .arg(m_removed)
+                         : QString());
+}

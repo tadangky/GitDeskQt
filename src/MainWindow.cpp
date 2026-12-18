@@ -1,0 +1,1794 @@
+#include "MainWindow.h"
+
+#include "CloneDialog.h"
+#include "DiffView.h"
+#include "GitConfigDialog.h"
+#include "Hosting.h"
+#include "HostingDialogs.h"
+#include "GitRunner.h"
+#include "Icons.h"
+#include "Widgets.h"
+
+#include <QAction>
+#include <QActionGroup>
+#include <QApplication>
+#include <QCheckBox>
+#include <QClipboard>
+#include <QCloseEvent>
+#include <QDateTime>
+#include <QDesktopServices>
+#include <QDir>
+#include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QInputDialog>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMenu>
+#include <QMenuBar>
+#include <QMessageBox>
+#include <QPlainTextEdit>
+#include <QProcess>
+#include <QProgressBar>
+#include <QPushButton>
+#include <QSettings>
+#include <QShortcut>
+#include <QSplitter>
+#include <QStackedWidget>
+#include <QStandardPaths>
+#include <QStatusBar>
+#include <QStyleHints>
+#include <QTimer>
+#include <QTabWidget>
+#include <QTemporaryFile>
+#include <QToolButton>
+#include <QUrl>
+#include <QVBoxLayout>
+#include <memory>
+
+#ifdef Q_OS_WIN
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#endif
+
+namespace {
+
+constexpr int kRoleIndex = Qt::UserRole; // change index / commit sha / file path
+constexpr int kRoleOrig = Qt::UserRole + 1;
+constexpr qint64 kMaxUntrackedPreview = 2 * 1024 * 1024;
+
+QString displayPath(const FileChange &c)
+{
+    if (!c.origPath.isEmpty())
+        return c.origPath + QStringLiteral("  \u2192  ") + c.path;
+    return c.path;
+}
+
+QString untrackedAsDiff(const QString &absPath, const QString &relPath)
+{
+    QFile f(absPath);
+    if (!f.open(QIODevice::ReadOnly))
+        return QObject::tr("new file: %1\n\n(cannot read file)").arg(relPath);
+    if (f.size() > kMaxUntrackedPreview)
+        return QObject::tr("new file: %1\n\n(file too large to preview: %2 KB)").arg(relPath).arg(f.size() / 1024);
+    const QByteArray data = f.readAll();
+    if (data.left(8000).contains('\0'))
+        return QObject::tr("new file: %1\n\nBinary file").arg(relPath);
+    QString text = QString::fromUtf8(data);
+    text.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    QStringList lines = text.split(QLatin1Char('\n'));
+    if (!lines.isEmpty() && lines.last().isEmpty())
+        lines.removeLast();
+    QString out = QStringLiteral("new file: %1\n@@ -0,0 +1,%2 @@\n").arg(relPath).arg(lines.size());
+    out.reserve(out.size() + text.size() + lines.size() + 16);
+    for (const QString &l : lines) {
+        out += QLatin1Char('+');
+        out += l;
+        out += QLatin1Char('\n');
+    }
+    return out;
+}
+
+// Names that git would parse as an option ("--upload-pack=…"). Ref names from a remote are untrusted.
+bool optionLike(const QString &name)
+{
+    return name.startsWith(QLatin1Char('-'));
+}
+
+QString fileManagerName()
+{
+#if defined(Q_OS_WIN)
+    return QObject::tr("Show in Explorer");
+#elif defined(Q_OS_MACOS)
+    return QObject::tr("Show in Finder");
+#else
+    return QObject::tr("Open in file manager");
+#endif
+}
+
+} // namespace
+
+// ───────────────────────────────── setup ─────────────────────────────────
+
+MainWindow::MainWindow(QWidget *parent)
+    : QMainWindow(parent)
+    , m_git(new GitRunner(this))
+{
+    Theme::apply(static_cast<Theme::Mode>(QSettings().value(QStringLiteral("theme"), 0).toInt()));
+    GitRunner::setCredentialHosts(AccountStore::instance().hosts());
+    connect(&AccountStore::instance(), &AccountStore::changed, this,
+            [] { GitRunner::setCredentialHosts(AccountStore::instance().hosts()); });
+
+    setupActions();
+    setupMenus();
+    setupUi();
+    updateThemedIcons();
+    loadSettings();
+    updateEnabled();
+    updateSyncButton();
+    updateRepoButton();
+
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+    connect(QGuiApplication::styleHints(), &QStyleHints::colorSchemeChanged, this, [this] {
+        if (Theme::mode() == Theme::Mode::System)
+            QTimer::singleShot(0, this, [this] {
+                updateThemedIcons();
+                applyTitleBarTheme();
+            });
+    });
+#endif
+    connect(m_git, &GitRunner::busyChanged, m_busy, &QWidget::setVisible);
+    connect(m_git, &GitRunner::progress, m_statusLabel, &QLabel::setText);
+}
+
+void MainWindow::setupActions()
+{
+    auto make = [this](const QString &text, const QKeySequence &key, auto slot) {
+        auto *a = new QAction(text, this);
+        if (!key.isEmpty())
+            a->setShortcut(key);
+        connect(a, &QAction::triggered, this, slot);
+        return a;
+    };
+    m_actAddRepo = make(tr("Add local repository…"), QKeySequence(Qt::CTRL | Qt::Key_O), [this] { addExistingRepository(); });
+    m_actClone = make(tr("Clone repository…"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_O), [this] { cloneRepository(); });
+    m_actNewRepo = make(tr("New repository…"), QKeySequence(Qt::CTRL | Qt::Key_N), [this] { createRepository(); });
+    m_actRemoveRepo = make(tr("Remove repository from list"), {}, [this] { removeCurrentRepository(); });
+    m_actRefresh = make(tr("Refresh"), QKeySequence(Qt::Key_F5), [this] { refresh(); });
+    m_actFetch = make(tr("Fetch"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_T), [this] { fetch(); });
+    m_actPull = make(tr("Pull"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_P), [this] { pull(); });
+    m_actPush = make(tr("Push"), QKeySequence(Qt::CTRL | Qt::Key_P), [this] { push(); });
+    m_actAddRemote = make(tr("Add remote…"), {}, [this] { addRemote(); });
+    m_actStash = make(tr("Stash all changes"), {}, [this] { stash(); });
+    m_actStashPop = make(tr("Restore latest stash"), {}, [this] { stashPop(); });
+    m_actFileManager = make(fileManagerName(), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_F), [this] { openInFileManager(); });
+    m_actTerminal = make(tr("Open in terminal"), QKeySequence(Qt::CTRL | Qt::Key_QuoteLeft), [this] { openTerminal(); });
+    m_actNewBranch = make(tr("New branch…"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_N), [this] { newBranch(); });
+    m_actDeleteBranch = make(tr("Delete branch…"), {}, [this] { deleteBranch(); });
+    m_actMerge = make(tr("Merge into current branch…"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_M), [this] { mergeBranch(); });
+    m_actCheckoutRemote = make(tr("Checkout remote branch…"), {}, [this] { checkoutRemoteBranch(); });
+
+    auto *themeGroup = new QActionGroup(this);
+    m_actThemeSystem = make(tr("Follow system"), {}, [this] { setTheme(Theme::Mode::System); });
+    m_actThemeLight = make(tr("Light"), {}, [this] { setTheme(Theme::Mode::Light); });
+    m_actThemeDark = make(tr("Dark"), {}, [this] { setTheme(Theme::Mode::Dark); });
+    for (QAction *a : {m_actThemeSystem, m_actThemeLight, m_actThemeDark}) {
+        a->setCheckable(true);
+        themeGroup->addAction(a);
+    }
+    m_actAccounts = make(tr("Accounts (GitHub / GitLab)…"), {}, [this] { AccountsDialog(this).exec(); });
+    m_actPublishHosted = make(tr("Publish to GitHub / GitLab…"), {}, [this] { publishToHosting(); });
+    m_actOpenRemote = make(tr("Open repository in browser"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_G),
+                           [this] { openRemoteInBrowser(false); });
+    m_actCreatePR = make(tr("Create pull / merge request"), QKeySequence(Qt::CTRL | Qt::Key_R),
+                         [this] { openRemoteInBrowser(true); });
+    m_actGlobalConfig = make(tr("Git settings for this computer…"), QKeySequence(Qt::CTRL | Qt::Key_Comma),
+                             [this] { editGitConfig(true); });
+    m_actRepoConfig = make(tr("Repository git settings…"), {}, [this] { editGitConfig(false); });
+    m_actOpenSettingsDir = make(tr("Open app settings folder"), {}, [this] {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(QSettings().fileName()).absolutePath()));
+    });
+    m_actSplitDiff = make(tr("Split diff view"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_D), [this] {
+        m_diff->setSplit(m_actSplitDiff->isChecked());
+    });
+    m_actSplitDiff->setCheckable(true);
+
+    switch (Theme::mode()) {
+    case Theme::Mode::System: m_actThemeSystem->setChecked(true); break;
+    case Theme::Mode::Light: m_actThemeLight->setChecked(true); break;
+    case Theme::Mode::Dark: m_actThemeDark->setChecked(true); break;
+    }
+}
+
+void MainWindow::setupMenus()
+{
+    auto *file = menuBar()->addMenu(tr("&File"));
+    file->addAction(m_actAddRepo);
+    file->addAction(m_actClone);
+    file->addAction(m_actNewRepo);
+    file->addSeparator();
+    file->addAction(m_actRemoveRepo);
+    file->addSeparator();
+    file->addAction(m_actAccounts);
+    file->addAction(m_actGlobalConfig);
+    file->addAction(m_actOpenSettingsDir);
+    file->addSeparator();
+    file->addAction(tr("E&xit"), QKeySequence::Quit, this, &QWidget::close);
+
+    auto *view = menuBar()->addMenu(tr("&View"));
+    view->addAction(tr("Changes"), QKeySequence(Qt::CTRL | Qt::Key_1), this, [this] { m_tabs->setCurrentIndex(0); });
+    view->addAction(tr("History"), QKeySequence(Qt::CTRL | Qt::Key_2), this, [this] { m_tabs->setCurrentIndex(1); });
+    view->addSeparator();
+    auto *theme = view->addMenu(tr("Theme"));
+    theme->addAction(m_actThemeSystem);
+    theme->addAction(m_actThemeLight);
+    theme->addAction(m_actThemeDark);
+    view->addAction(m_actSplitDiff);
+
+    auto *repo = menuBar()->addMenu(tr("&Repository"));
+    repo->addAction(m_actRefresh);
+    repo->addAction(m_actRepoConfig);
+    repo->addAction(m_actOpenRemote);
+    repo->addAction(m_actPublishHosted);
+    repo->addSeparator();
+    repo->addAction(m_actFetch);
+    repo->addAction(m_actPull);
+    repo->addAction(m_actPush);
+    repo->addAction(m_actAddRemote);
+    repo->addSeparator();
+    repo->addAction(m_actStash);
+    repo->addAction(m_actStashPop);
+    repo->addSeparator();
+    repo->addAction(m_actFileManager);
+    repo->addAction(m_actTerminal);
+
+    auto *branch = menuBar()->addMenu(tr("&Branch"));
+    branch->addAction(m_actNewBranch);
+    branch->addAction(m_actCheckoutRemote);
+    branch->addAction(m_actMerge);
+    branch->addAction(m_actCreatePR);
+    branch->addSeparator();
+    branch->addAction(m_actDeleteBranch);
+
+    auto *help = menuBar()->addMenu(tr("&Help"));
+    help->addAction(tr("About"), this, [this] {
+        QMessageBox::about(this, tr("About GitDesk Qt"),
+                           tr("<b>GitDesk Qt</b> %1<br>A lightweight Git client written in C++/Qt %2.<br>"
+                              "Uses the git command line under the hood.")
+                               .arg(QStringLiteral(GITDESK_VERSION), QString::fromLatin1(qVersion())));
+    });
+}
+
+QWidget *MainWindow::createWelcomePage()
+{
+    auto *page = new QWidget;
+    page->setObjectName(QStringLiteral("welcome"));
+    page->setAttribute(Qt::WA_StyledBackground);
+    auto *outer = new QVBoxLayout(page);
+    auto *column = new QWidget;
+    column->setMaximumWidth(460);
+    auto *v = new QVBoxLayout(column);
+    v->setSpacing(10);
+
+    auto *title = new QLabel(tr("Welcome to GitDesk Qt"));
+    title->setObjectName(QStringLiteral("welcomeTitle"));
+    auto *subtitle = new QLabel(tr("A fast, native Git client. Pick a repository to get started."));
+    subtitle->setObjectName(QStringLiteral("welcomeSubtitle"));
+    subtitle->setWordWrap(true);
+    v->addWidget(title);
+    v->addWidget(subtitle);
+    v->addSpacing(16);
+
+    auto makeButton = [&](const QString &text, QAction *action) {
+        auto *b = new QPushButton(text);
+        b->setObjectName(QStringLiteral("welcomeButton"));
+        b->setIconSize(QSize(22, 22));
+        b->setCursor(Qt::PointingHandCursor);
+        connect(b, &QPushButton::clicked, action, &QAction::trigger);
+        v->addWidget(b);
+        return b;
+    };
+    m_welcomeAdd = makeButton(tr("Add an existing repository from your computer"), m_actAddRepo);
+    m_welcomeClone = makeButton(tr("Clone a repository from a URL"), m_actClone);
+    m_welcomeNew = makeButton(tr("Create a new repository"), m_actNewRepo);
+
+    outer->addStretch(2);
+    outer->addWidget(column, 0, Qt::AlignHCenter);
+    outer->addStretch(3);
+    return page;
+}
+
+void MainWindow::setupUi()
+{
+    auto *central = new QWidget;
+    auto *root = new QVBoxLayout(central);
+    root->setContentsMargins(0, 0, 0, 0);
+    root->setSpacing(0);
+
+    // ── top bar ──
+    auto *topBar = new QWidget;
+    topBar->setObjectName(QStringLiteral("topBar"));
+    topBar->setAttribute(Qt::WA_StyledBackground);
+    auto *tl = new QHBoxLayout(topBar);
+    tl->setContentsMargins(0, 0, 8, 0);
+    tl->setSpacing(0);
+
+    m_repoButton = new HeaderButton(Icons::Repo);
+    m_repoButton->setSubtitle(tr("Current repository"));
+    m_branchButton = new HeaderButton(Icons::Branch);
+    m_branchButton->setSubtitle(tr("Current branch"));
+    m_syncButton = new HeaderButton(Icons::Fetch);
+    m_syncButton->setSubtitleOnTop(false);
+    m_syncButton->setShowArrow(false);
+    m_syncButton->setContextMenuPolicy(Qt::CustomContextMenu);
+    m_refreshButton = new QToolButton;
+    m_refreshButton->setObjectName(QStringLiteral("flatTool"));
+    m_refreshButton->setDefaultAction(m_actRefresh);
+    m_refreshButton->setIconSize(QSize(18, 18));
+    m_refreshButton->setToolButtonStyle(Qt::ToolButtonIconOnly);
+
+    tl->addWidget(m_repoButton);
+    tl->addWidget(m_branchButton);
+    tl->addWidget(m_syncButton);
+    tl->addStretch(1);
+    tl->addWidget(m_refreshButton);
+    root->addWidget(topBar);
+
+    m_repoPopup = new PopupList(tr("Repositories"), this);
+    m_repoPopup->addFooterButton(tr("Add local repository…"), Icons::Folder, [this] { addExistingRepository(); });
+    m_repoPopup->addFooterButton(tr("Clone repository…"), Icons::Clone, [this] { cloneRepository(); });
+    m_repoPopup->addFooterButton(tr("New repository…"), Icons::Plus, [this] { createRepository(); });
+    connect(m_repoPopup, &PopupList::activated, this, &MainWindow::openRepository);
+
+    m_branchPopup = new PopupList(tr("Branches"), this);
+    m_branchPopup->addFooterButton(tr("New branch…"), Icons::Plus, [this] { newBranch(); });
+    m_branchPopup->addFooterButton(tr("Checkout remote branch…"), Icons::Remote, [this] { checkoutRemoteBranch(); });
+    connect(m_branchPopup, &PopupList::activated, this, &MainWindow::switchBranch);
+
+    connect(m_repoButton, &QAbstractButton::clicked, this, &MainWindow::showRepoPopup);
+    connect(m_branchButton, &QAbstractButton::clicked, this, &MainWindow::showBranchPopup);
+    connect(m_syncButton, &QAbstractButton::clicked, this, &MainWindow::syncPrimary);
+    connect(m_syncButton, &QWidget::customContextMenuRequested, this, [this](const QPoint &pos) {
+        QMenu menu(this);
+        menu.addAction(m_actFetch);
+        menu.addAction(m_actPull);
+        menu.addAction(m_actPush);
+        menu.exec(m_syncButton->mapToGlobal(pos));
+    });
+
+    // ── changes page ──
+    auto *changesPage = new QWidget;
+    auto *cv = new QVBoxLayout(changesPage);
+    cv->setContentsMargins(0, 0, 0, 0);
+    cv->setSpacing(0);
+
+    auto *hdrWidget = new QWidget;
+    hdrWidget->setObjectName(QStringLiteral("changesHeader"));
+    hdrWidget->setAttribute(Qt::WA_StyledBackground);
+    auto *hdr = new QHBoxLayout(hdrWidget);
+    hdr->setContentsMargins(10, 8, 10, 8);
+    m_selectAll = new QCheckBox(tr("0 changed files"));
+    m_selectAll->setTristate(true);
+    hdr->addWidget(m_selectAll);
+    cv->addWidget(hdrWidget);
+
+    m_changesList = new QListWidget;
+    m_changesList->setItemDelegate(new ChangeDelegate(m_changesList));
+    m_changesList->setUniformItemSizes(true);
+    m_changesList->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    m_changesList->setContextMenuPolicy(Qt::CustomContextMenu);
+    m_changesList->setMouseTracking(true);
+    cv->addWidget(m_changesList, 1);
+
+    auto *commitPanel = new QWidget;
+    commitPanel->setObjectName(QStringLiteral("commitPanel"));
+    commitPanel->setAttribute(Qt::WA_StyledBackground);
+    auto *pv = new QVBoxLayout(commitPanel);
+    pv->setContentsMargins(10, 10, 10, 10);
+    pv->setSpacing(8);
+    m_summary = new QLineEdit;
+    m_summary->setPlaceholderText(tr("Summary (required)"));
+    m_description = new QPlainTextEdit;
+    m_description->setPlaceholderText(tr("Description"));
+    m_description->setFixedHeight(90);
+    m_description->setTabChangesFocus(true);
+    m_commitButton = new QPushButton(tr("Commit"));
+    m_commitButton->setObjectName(QStringLiteral("primary"));
+    m_commitButton->setCursor(Qt::PointingHandCursor);
+    pv->addWidget(m_summary);
+    pv->addWidget(m_description);
+    pv->addWidget(m_commitButton);
+    cv->addWidget(commitPanel);
+
+    for (auto key : {Qt::Key_Return, Qt::Key_Enter}) {
+        auto *sc = new QShortcut(QKeySequence(Qt::CTRL | key), commitPanel);
+        sc->setContext(Qt::WidgetWithChildrenShortcut);
+        connect(sc, &QShortcut::activated, this, &MainWindow::commit);
+    }
+
+    connect(m_changesList, &QListWidget::itemSelectionChanged, this, [this] { showChangeDiff(currentChangeIndex(), false); });
+    connect(m_changesList, &QListWidget::itemChanged, this, &MainWindow::onChangeItemChanged);
+    connect(m_changesList, &QListWidget::customContextMenuRequested, this, &MainWindow::changesContextMenu);
+    connect(m_changesList, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *it) {
+        const int i = it->data(kRoleIndex).toInt();
+        if (i >= 0 && i < m_changes.size())
+            openFile(absPath(m_changes[i].path));
+    });
+    connect(m_selectAll, &QCheckBox::clicked, this, &MainWindow::onSelectAllClicked);
+    connect(m_summary, &QLineEdit::textChanged, this, &MainWindow::updateCommitButton);
+    connect(m_summary, &QLineEdit::returnPressed, this, [this] { m_description->setFocus(); });
+    connect(m_commitButton, &QPushButton::clicked, this, &MainWindow::commit);
+
+    // ── history page ──
+    m_historySplitter = new QSplitter(Qt::Vertical);
+    m_historySplitter->setChildrenCollapsible(false);
+    m_historyList = new QListWidget;
+    m_historyList->setItemDelegate(new CommitDelegate(m_historyList));
+    m_historyList->setUniformItemSizes(true);
+    m_historyList->setContextMenuPolicy(Qt::CustomContextMenu);
+    m_historyList->setMouseTracking(true);
+    m_commitFiles = new QListWidget;
+    m_commitFiles->setUniformItemSizes(true);
+    m_commitFiles->setTextElideMode(Qt::ElideMiddle);
+    m_commitFiles->setIconSize(QSize(16, 16));
+    m_historySplitter->addWidget(m_historyList);
+    m_historySplitter->addWidget(m_commitFiles);
+    m_historySplitter->setStretchFactor(0, 3);
+    m_historySplitter->setStretchFactor(1, 1);
+
+    connect(m_historyList, &QListWidget::itemSelectionChanged, this, &MainWindow::onCommitSelected);
+    connect(m_historyList, &QListWidget::customContextMenuRequested, this, &MainWindow::historyContextMenu);
+    connect(m_commitFiles, &QListWidget::itemSelectionChanged, this, &MainWindow::onCommitFileSelected);
+
+    m_tabs = new QTabWidget;
+    m_tabs->setDocumentMode(true);
+    m_tabs->tabBar()->setExpanding(true);
+    m_tabs->addTab(changesPage, tr("Changes"));
+    m_tabs->addTab(m_historySplitter, tr("History"));
+    connect(m_tabs, &QTabWidget::currentChanged, this, [this](int i) {
+        if (i == 0)
+            showChangeDiff(currentChangeIndex(), false);
+        else
+            onCommitSelected();
+    });
+
+    // ── diff ──
+    m_diff = new DiffView;
+    m_diff->setSplit(QSettings().value(QStringLiteral("splitDiff"), false).toBool());
+    connect(m_diff, &DiffView::splitChanged, this, [this](bool split) {
+        QSettings().setValue(QStringLiteral("splitDiff"), split);
+        if (m_actSplitDiff)
+            m_actSplitDiff->setChecked(split);
+    });
+
+    m_mainSplitter = new QSplitter(Qt::Horizontal);
+    m_mainSplitter->setChildrenCollapsible(false);
+    m_mainSplitter->addWidget(m_tabs);
+    m_mainSplitter->addWidget(m_diff);
+    m_mainSplitter->setStretchFactor(0, 0);
+    m_mainSplitter->setStretchFactor(1, 1);
+    m_mainSplitter->setSizes({360, 900});
+    m_tabs->setMinimumWidth(280);
+
+    m_stack = new QStackedWidget;
+    m_stack->addWidget(createWelcomePage());
+    m_stack->addWidget(m_mainSplitter);
+    root->addWidget(m_stack, 1);
+    setCentralWidget(central);
+
+    // ── status bar ──
+    m_statusLabel = new QLabel;
+    m_busy = new QProgressBar;
+    m_busy->setRange(0, 0);
+    m_busy->setFixedSize(110, 6);
+    m_busy->setTextVisible(false);
+    m_busy->hide();
+    statusBar()->setSizeGripEnabled(false);
+    statusBar()->addWidget(m_statusLabel, 1);
+    statusBar()->addPermanentWidget(m_busy);
+
+    resize(1280, 800);
+}
+
+void MainWindow::setTheme(Theme::Mode mode)
+{
+    Theme::apply(mode);
+    QSettings().setValue(QStringLiteral("theme"), static_cast<int>(mode));
+    updateThemedIcons();
+    applyTitleBarTheme();
+}
+
+void MainWindow::showEvent(QShowEvent *e)
+{
+    QMainWindow::showEvent(e);
+    applyTitleBarTheme();
+}
+
+void MainWindow::applyTitleBarTheme()
+{
+#ifdef Q_OS_WIN
+    // Windows 10 does not always follow the app's color scheme for the title bar; set it directly.
+    using DwmSetWindowAttributeFn = HRESULT(WINAPI *)(HWND, DWORD, LPCVOID, DWORD);
+    static const auto setAttr = [] {
+        HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+        return dwm ? reinterpret_cast<DwmSetWindowAttributeFn>(GetProcAddress(dwm, "DwmSetWindowAttribute")) : nullptr;
+    }();
+    if (!setAttr)
+        return;
+    const BOOL dark = Theme::colors().dark ? TRUE : FALSE;
+    const HWND hwnd = reinterpret_cast<HWND>(winId());
+    // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win10 2004+), 19 = same attribute on Win10 1809–1909.
+    if (FAILED(setAttr(hwnd, 20, &dark, sizeof(dark))))
+        setAttr(hwnd, 19, &dark, sizeof(dark));
+    // Force a non-client repaint so the change is visible immediately.
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+#endif
+}
+
+void MainWindow::updateThemedIcons()
+{
+    const ThemeColors &c = Theme::colors();
+    m_actRefresh->setIcon(Icons::get(Icons::Refresh, c.muted));
+    m_actAddRepo->setIcon(Icons::get(Icons::Folder, c.text));
+    m_actClone->setIcon(Icons::get(Icons::Clone, c.text));
+    m_actNewRepo->setIcon(Icons::get(Icons::Plus, c.text));
+    m_actNewBranch->setIcon(Icons::get(Icons::Branch, c.text));
+    m_actFetch->setIcon(Icons::get(Icons::Fetch, c.text));
+    m_actPull->setIcon(Icons::get(Icons::Pull, c.text));
+    m_actPush->setIcon(Icons::get(Icons::Push, c.text));
+    m_welcomeAdd->setIcon(Icons::get(Icons::Folder, c.accent));
+    m_welcomeClone->setIcon(Icons::get(Icons::Clone, c.accent));
+    m_welcomeNew->setIcon(Icons::get(Icons::Plus, c.accent));
+
+    for (int i = 0; i < m_changesList->count(); ++i) {
+        QListWidgetItem *it = m_changesList->item(i);
+        const int idx = it->data(kRoleIndex).toInt();
+        if (idx >= 0 && idx < m_changes.size())
+            it->setIcon(statusIcon(m_changes[idx]));
+    }
+    for (int i = 0; i < m_commitFiles->count(); ++i) {
+        QListWidgetItem *it = m_commitFiles->item(i);
+        FileChange fc;
+        fc.x = it->data(Qt::UserRole + 2).toChar().toLatin1();
+        it->setIcon(statusIcon(fc));
+    }
+    m_repoButton->update();
+    m_branchButton->update();
+    m_syncButton->update();
+}
+
+QIcon MainWindow::statusIcon(const FileChange &c) const
+{
+    const ThemeColors &t = Theme::colors();
+    if (c.isConflicted())
+        return Icons::status(QLatin1Char('!'), t.warning);
+    if (c.isNew())
+        return Icons::status(QLatin1Char('+'), t.success);
+    if (c.isDeleted())
+        return Icons::status(QChar(0x2212), t.danger);
+    if (c.isRenamed())
+        return Icons::status(QChar(0x2192), t.info);
+    return Icons::status(QChar(0x2022), t.warning);
+}
+
+void MainWindow::loadSettings()
+{
+    QSettings s;
+    restoreGeometry(s.value(QStringLiteral("geometry")).toByteArray());
+    m_mainSplitter->restoreState(s.value(QStringLiteral("mainSplitter")).toByteArray());
+    m_historySplitter->restoreState(s.value(QStringLiteral("historySplitter")).toByteArray());
+    m_repos = s.value(QStringLiteral("repositories")).toStringList();
+    const QString last = s.value(QStringLiteral("lastRepository")).toString();
+    if (!last.isEmpty() && m_repos.contains(last) && QDir(last).exists()) {
+        openRepository(last);
+    } else {
+        for (const QString &r : std::as_const(m_repos))
+            if (QDir(r).exists()) {
+                openRepository(r);
+                break;
+            }
+    }
+}
+
+void MainWindow::saveSettings()
+{
+    QSettings s;
+    s.setValue(QStringLiteral("geometry"), saveGeometry());
+    s.setValue(QStringLiteral("mainSplitter"), m_mainSplitter->saveState());
+    s.setValue(QStringLiteral("historySplitter"), m_historySplitter->saveState());
+    s.setValue(QStringLiteral("repositories"), m_repos);
+    s.setValue(QStringLiteral("lastRepository"), m_repo);
+}
+
+void MainWindow::closeEvent(QCloseEvent *e)
+{
+    saveSettings();
+    e->accept();
+}
+
+void MainWindow::changeEvent(QEvent *e)
+{
+    // Like other desktop git clients: refresh when the window regains focus.
+    if (e->type() == QEvent::ActivationChange && isActiveWindow() && !m_repo.isEmpty()
+        && (!m_lastRefresh.isValid() || m_lastRefresh.elapsed() > 1500)) {
+        refresh();
+    }
+    QMainWindow::changeEvent(e);
+}
+
+void MainWindow::updateEnabled()
+{
+    const bool has = !m_repo.isEmpty();
+    for (QAction *a : {m_actRemoveRepo, m_actRepoConfig, m_actOpenRemote, m_actPublishHosted, m_actCreatePR, m_actRefresh, m_actFetch, m_actPull, m_actPush, m_actAddRemote, m_actStash,
+                       m_actStashPop, m_actFileManager, m_actTerminal, m_actNewBranch, m_actDeleteBranch, m_actMerge,
+                       m_actCheckoutRemote})
+        a->setEnabled(has);
+    m_branchButton->setEnabled(has);
+    m_stack->setCurrentIndex(has ? 1 : 0);
+    updateCommitButton();
+}
+
+// ───────────────────────────── repositories ─────────────────────────────
+
+void MainWindow::updateRepoButton()
+{
+    m_repoButton->setTitle(m_repo.isEmpty() ? tr("Choose a repository") : QFileInfo(m_repo).fileName());
+    if (!m_repo.isEmpty())
+        m_repoButton->setToolTip(QDir::toNativeSeparators(m_repo));
+}
+
+void MainWindow::showRepoPopup()
+{
+    QList<PopupList::Item> items;
+    for (const QString &r : std::as_const(m_repos))
+        items.append({QFileInfo(r).fileName(), r, QDir::toNativeSeparators(r), r == m_repo});
+    m_repoPopup->setItems(items);
+    m_repoPopup->popup(m_repoButton);
+}
+
+void MainWindow::addExistingRepository()
+{
+    const QString dir = QFileDialog::getExistingDirectory(this, tr("Add local repository"),
+                                                          m_repo.isEmpty() ? QDir::homePath() : QFileInfo(m_repo).path());
+    if (!dir.isEmpty())
+        addRepositoryPath(dir);
+}
+
+void MainWindow::addRepositoryPath(const QString &path)
+{
+    m_git->run(path, {QStringLiteral("rev-parse"), QStringLiteral("--show-toplevel")}, [this, path](const GitResult &r) {
+        if (!r.ok()) {
+            const auto answer = QMessageBox::question(
+                this, tr("Not a git repository"),
+                tr("%1\nis not a git repository.\n\nCreate a new repository here?").arg(QDir::toNativeSeparators(path)));
+            if (answer == QMessageBox::Yes)
+                runOp(tr("Initializing repository"), path, {QStringLiteral("init")}, [this, path] { addRepositoryPath(path); });
+            return;
+        }
+        const QString top = QDir::cleanPath(r.outText().trimmed());
+#ifdef Q_OS_WIN
+        const Qt::CaseSensitivity cs = Qt::CaseInsensitive;
+#else
+        const Qt::CaseSensitivity cs = Qt::CaseSensitive;
+#endif
+        if (!m_repos.contains(top, cs)) {
+            m_repos.append(top);
+            m_repos.sort(Qt::CaseInsensitive);
+        }
+        for (const QString &x : std::as_const(m_repos))
+            if (x.compare(top, cs) == 0) {
+                openRepository(x);
+                break;
+            }
+        saveSettings();
+    });
+}
+
+void MainWindow::cloneRepository()
+{
+    const QString defParent = QDir(QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation)).filePath(QStringLiteral("Repos"));
+    CloneDialog dlg(defParent, this);
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+    const QString dest = dlg.destination();
+    runOp(tr("Cloning %1").arg(dlg.url()), QString(),
+          {QStringLiteral("clone"), QStringLiteral("--progress"), QStringLiteral("--"), dlg.url(), dest},
+          [this, dest] { addRepositoryPath(dest); });
+}
+
+void MainWindow::createRepository()
+{
+    const QString dir = QFileDialog::getExistingDirectory(this, tr("Choose (or create) a folder for the new repository"),
+                                                          QDir::homePath());
+    if (dir.isEmpty())
+        return;
+    runOp(tr("Initializing repository"), dir, {QStringLiteral("init")}, [this, dir] { addRepositoryPath(dir); });
+}
+
+void MainWindow::removeCurrentRepository()
+{
+    if (m_repo.isEmpty())
+        return;
+    if (QMessageBox::question(this, tr("Remove repository"),
+                              tr("Remove \"%1\" from the list?\nFiles on disk are not touched.").arg(QFileInfo(m_repo).fileName()))
+        != QMessageBox::Yes)
+        return;
+    m_repos.removeAll(m_repo);
+    openRepository(m_repos.value(0));
+    saveSettings();
+}
+
+void MainWindow::openRepository(const QString &path)
+{
+    ++m_refreshGen; // drop results of the previous repository
+    m_repo = path;
+    m_gitDir.clear();
+    m_excluded.clear();
+    m_changes.clear();
+    m_lastStatusRaw.clear();
+    m_commits.clear();
+    m_historyKey.clear();
+    m_selectedCommit.clear();
+    m_branch.clear();
+    m_localBranches.clear();
+    m_remotes.clear();
+    m_hasUpstream = false;
+    m_ahead = m_behind = 0;
+    m_changesList->clear();
+    m_historyList->clear();
+    m_commitFiles->clear();
+    m_branchButton->setTitle(QStringLiteral("—"));
+    m_tabs->setTabText(0, tr("Changes"));
+    updateRepoButton();
+    updateEnabled();
+    updateSyncButton();
+
+    if (m_repo.isEmpty()) {
+        setWindowTitle(QStringLiteral("GitDesk Qt"));
+        return;
+    }
+    setWindowTitle(QStringLiteral("%1 — GitDesk Qt").arg(QFileInfo(m_repo).fileName()));
+    QSettings().setValue(QStringLiteral("lastRepository"), m_repo);
+    m_diff->setMessage(QString());
+    refresh();
+}
+
+// ──────────────────────────────── refresh ────────────────────────────────
+
+void MainWindow::refresh()
+{
+    if (m_repo.isEmpty())
+        return;
+    m_lastRefresh.restart();
+    const int gen = ++m_refreshGen;
+    const QString repo = m_repo;
+    auto alive = [this, gen, repo] { return gen == m_refreshGen && repo == m_repo; };
+
+    m_git->run(repo, {QStringLiteral("status"), QStringLiteral("--porcelain=v1"), QStringLiteral("-z"), QStringLiteral("-uall")},
+               [this, alive](const GitResult &r) {
+                   if (!alive())
+                       return;
+                   if (!r.ok()) {
+                       m_diff->setMessage(tr("Unable to read repository status:\n\n%1").arg(r.errorText()));
+                       return;
+                   }
+                   applyStatus(r.out);
+               });
+
+    m_git->run(repo, {QStringLiteral("symbolic-ref"), QStringLiteral("--short"), QStringLiteral("-q"), QStringLiteral("HEAD")},
+               [this, alive, repo](const GitResult &r) {
+                   if (!alive())
+                       return;
+                   m_branch = r.ok() ? r.outText().trimmed() : QString();
+                   m_git->run(repo, {QStringLiteral("for-each-ref"), QStringLiteral("--format=%(refname:short)"), QStringLiteral("refs/heads")},
+                              [this, alive](const GitResult &r2) {
+                                  if (alive())
+                                      applyBranches(r2.ok() ? r2.out : QByteArray());
+                              });
+               });
+
+    m_git->run(repo, {QStringLiteral("rev-parse"), QStringLiteral("--absolute-git-dir")}, [this, alive](const GitResult &r) {
+        if (!alive())
+            return;
+        m_gitDir = r.ok() ? r.outText().trimmed() : QString();
+        updateSyncButton();
+    });
+
+    m_git->run(repo, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("-q"), QStringLiteral("HEAD")},
+               [this, alive](const GitResult &r) {
+                   if (!alive())
+                       return;
+                   m_hasHead = r.ok();
+                   updateSyncButton();
+                   loadHistory();
+               });
+
+    m_git->run(repo, {QStringLiteral("remote")}, [this, alive](const GitResult &r) {
+        if (!alive())
+            return;
+        m_remotes = r.outText().split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        for (QString &x : m_remotes)
+            x = x.trimmed();
+        updateSyncButton();
+    });
+
+    m_git->run(repo, {QStringLiteral("rev-list"), QStringLiteral("--left-right"), QStringLiteral("--count"), QStringLiteral("HEAD...@{upstream}")},
+               [this, alive](const GitResult &r) {
+                   if (!alive())
+                       return;
+                   m_hasUpstream = r.ok();
+                   m_ahead = m_behind = 0;
+                   if (r.ok()) {
+                       const QStringList p = r.outText().simplified().split(QLatin1Char(' '));
+                       m_ahead = p.value(0).toInt();
+                       m_behind = p.value(1).toInt();
+                   }
+                   updateSyncButton();
+               });
+}
+
+void MainWindow::applyStatus(const QByteArray &raw)
+{
+    if (raw == m_lastStatusRaw && m_changesList->count() == m_changes.size()) {
+        showChangeDiff(currentChangeIndex(), true); // file content may have changed
+        return;
+    }
+    m_lastStatusRaw = raw;
+
+    QString selected;
+    if (const int i = currentChangeIndex(); i >= 0)
+        selected = m_changes[i].path;
+
+    m_changes = GitParse::status(raw);
+
+    QSet<QString> present;
+    {
+        QSignalBlocker block(m_changesList);
+        m_changesList->clear();
+        QListWidgetItem *toSelect = nullptr;
+        for (int i = 0; i < m_changes.size(); ++i) {
+            const FileChange &c = m_changes[i];
+            present.insert(c.path);
+            auto *item = new QListWidgetItem(statusIcon(c), displayPath(c));
+            item->setData(kRoleIndex, i);
+            item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+            item->setCheckState(m_excluded.contains(c.path) ? Qt::Unchecked : Qt::Checked);
+            item->setToolTip(QStringLiteral("%1%2  %3").arg(QLatin1Char(c.x), QLatin1Char(c.y), displayPath(c)));
+            m_changesList->addItem(item);
+            if (c.path == selected)
+                toSelect = item;
+        }
+        if (!toSelect && selected.isEmpty() && m_changesList->count() > 0)
+            toSelect = m_changesList->item(0); // show a diff right away
+        if (toSelect)
+            m_changesList->setCurrentItem(toSelect);
+    }
+    m_excluded.intersect(present);
+
+    m_tabs->setTabText(0, m_changes.isEmpty() ? tr("Changes") : tr("Changes (%1)").arg(m_changes.size()));
+    updateSelectAll();
+    updateCommitButton();
+    if (m_tabs->currentIndex() == 0)
+        showChangeDiff(currentChangeIndex(), true);
+}
+
+void MainWindow::applyBranches(const QByteArray &raw)
+{
+    m_localBranches = QString::fromUtf8(raw).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    for (QString &b : m_localBranches)
+        b = b.trimmed();
+    m_branchButton->setTitle(m_branch.isEmpty() ? tr("(detached HEAD)") : m_branch);
+    updateCommitButton();
+    updateSyncButton();
+}
+
+void MainWindow::loadHistory()
+{
+    if (!m_hasHead) {
+        m_commits.clear();
+        m_historyKey.clear();
+        m_historyList->clear();
+        m_commitFiles->clear();
+        return;
+    }
+    const int gen = m_refreshGen;
+    const QString repo = m_repo;
+    m_git->run(repo, {QStringLiteral("log"), QStringLiteral("-n"), QStringLiteral("500"),
+                      QStringLiteral("--format=%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%s%x1e")},
+               [this, gen, repo](const GitResult &r) {
+                   if (gen != m_refreshGen || repo != m_repo)
+                       return;
+                   applyHistory(r.ok() ? r.out : QByteArray());
+               });
+}
+
+void MainWindow::applyHistory(const QByteArray &raw)
+{
+    QVector<CommitInfo> commits = GitParse::log(raw);
+    const QString key = commits.isEmpty() ? QString() : commits.first().sha + QString::number(commits.size());
+    if (key == m_historyKey)
+        return;
+    m_historyKey = key;
+    m_commits = std::move(commits);
+
+    QSignalBlocker block(m_historyList);
+    m_historyList->clear();
+    QListWidgetItem *toSelect = nullptr;
+    for (const CommitInfo &c : std::as_const(m_commits)) {
+        auto *item = new QListWidgetItem(c.subject);
+        item->setData(CommitDelegate::ShaRole, c.sha);
+        item->setData(CommitDelegate::AuthorRole, c.author);
+        item->setData(CommitDelegate::TimeRole, GitParse::relativeTime(c.date));
+        item->setData(CommitDelegate::ShortShaRole, c.shortSha);
+        item->setToolTip(QStringLiteral("%1\n%2 <%3>\n%4").arg(c.sha, c.author, c.email, c.date));
+        m_historyList->addItem(item);
+        if (c.sha == m_selectedCommit)
+            toSelect = item;
+    }
+    if (!toSelect && m_historyList->count() > 0)
+        toSelect = m_historyList->item(0);
+    if (toSelect)
+        m_historyList->setCurrentItem(toSelect);
+}
+
+// ──────────────────────────────── changes ────────────────────────────────
+
+int MainWindow::currentChangeIndex() const
+{
+    const auto sel = m_changesList->selectedItems();
+    if (sel.size() != 1)
+        return -1;
+    const int i = sel.first()->data(kRoleIndex).toInt();
+    return (i >= 0 && i < m_changes.size()) ? i : -1;
+}
+
+QString MainWindow::absPath(const QString &relPath) const
+{
+    return QDir(m_repo).absoluteFilePath(relPath);
+}
+
+void MainWindow::showChangeDiff(int index, bool keepScroll)
+{
+    if (m_tabs->currentIndex() != 0)
+        return;
+    const quint64 token = ++m_diffToken;
+    if (index < 0) {
+        const int n = static_cast<int>(m_changesList->selectedItems().size());
+        m_diff->setMessage(m_changes.isEmpty() ? tr("No local changes\n\nEverything is committed. Edit files and they will show up here.")
+                           : n > 1             ? tr("%1 files selected").arg(n)
+                                               : tr("Select a file to see its changes"));
+        return;
+    }
+    const FileChange c = m_changes[index];
+    if (c.isUntracked()) {
+        m_diff->setDiff(untrackedAsDiff(absPath(c.path), c.path), keepScroll);
+        return;
+    }
+    QStringList args{QStringLiteral("diff"), QStringLiteral("--no-color"), QStringLiteral("--no-ext-diff"),
+                     QStringLiteral("-M")};
+    if (m_hasHead)
+        args << QStringLiteral("HEAD");
+    else
+        args << QStringLiteral("--cached");
+    args << QStringLiteral("--");
+    if (!c.origPath.isEmpty())
+        args << c.origPath;
+    args << c.path;
+
+    const QString repo = m_repo;
+    m_git->run(repo, args, [this, token, c, keepScroll, repo](const GitResult &r) {
+        if (token != m_diffToken || repo != m_repo)
+            return;
+        if (r.ok() && !r.out.isEmpty()) {
+            m_diff->setDiff(r.outText(), keepScroll);
+        } else if (QFileInfo::exists(absPath(c.path)) && (c.isNew() || !r.ok())) {
+            m_diff->setDiff(untrackedAsDiff(absPath(c.path), c.path), keepScroll);
+        } else if (!r.ok()) {
+            m_diff->setMessage(r.errorText());
+        } else {
+            m_diff->setMessage(tr("No content changes (mode or line-ending change only)"));
+        }
+    });
+}
+
+void MainWindow::onChangeItemChanged(QListWidgetItem *item)
+{
+    const int i = item->data(kRoleIndex).toInt();
+    if (i < 0 || i >= m_changes.size())
+        return;
+    const bool checked = item->checkState() == Qt::Checked;
+    // Toggling one of several selected rows toggles all of them.
+    const auto sel = m_changesList->selectedItems();
+    QSignalBlocker block(m_changesList);
+    const auto targets = (sel.size() > 1 && sel.contains(item)) ? sel : QList<QListWidgetItem *>{item};
+    for (QListWidgetItem *it : targets) {
+        it->setCheckState(checked ? Qt::Checked : Qt::Unchecked);
+        const QString &p = m_changes[it->data(kRoleIndex).toInt()].path;
+        if (checked)
+            m_excluded.remove(p);
+        else
+            m_excluded.insert(p);
+    }
+    m_changesList->viewport()->update();
+    updateSelectAll();
+    updateCommitButton();
+}
+
+void MainWindow::onSelectAllClicked()
+{
+    // Partial or none checked → check all; all checked → uncheck all.
+    const bool all = m_excluded.isEmpty();
+    QSignalBlocker block(m_changesList);
+    m_excluded.clear();
+    for (int i = 0; i < m_changesList->count(); ++i) {
+        QListWidgetItem *it = m_changesList->item(i);
+        if (all) {
+            it->setCheckState(Qt::Unchecked);
+            m_excluded.insert(m_changes[it->data(kRoleIndex).toInt()].path);
+        } else {
+            it->setCheckState(Qt::Checked);
+        }
+    }
+    m_changesList->viewport()->update();
+    updateSelectAll();
+    updateCommitButton();
+}
+
+void MainWindow::updateSelectAll()
+{
+    const int total = static_cast<int>(m_changes.size());
+    const int checked = total - static_cast<int>(m_excluded.size());
+    m_selectAll->setText(total == 1 ? tr("1 changed file") : tr("%1 changed files").arg(total));
+    m_selectAll->setEnabled(total > 0);
+    m_selectAll->setCheckState(checked == 0 ? Qt::Unchecked : checked == total ? Qt::Checked : Qt::PartiallyChecked);
+}
+
+void MainWindow::updateCommitButton()
+{
+    const int checked = static_cast<int>(m_changes.size() - m_excluded.size());
+    const QString target = m_branch.isEmpty() ? tr("detached HEAD") : m_branch;
+    m_commitButton->setText(checked > 0 ? tr("Commit %n file(s) to %1", nullptr, checked).arg(target)
+                                        : tr("Commit to %1").arg(target));
+    m_commitButton->setEnabled(!m_repo.isEmpty() && !m_committing && checked > 0
+                               && !m_summary->text().trimmed().isEmpty());
+}
+
+void MainWindow::commit()
+{
+    if (!m_commitButton->isEnabled())
+        return;
+    QStringList addPaths;
+    QStringList commitPaths;
+    for (const FileChange &c : std::as_const(m_changes)) {
+        if (m_excluded.contains(c.path))
+            continue;
+        addPaths << c.path;
+        commitPaths << c.path;
+        if (!c.origPath.isEmpty() && c.x == 'R')
+            commitPaths << c.origPath;
+    }
+    if (addPaths.isEmpty())
+        return;
+
+    QString msg = m_summary->text().trimmed();
+    const QString desc = m_description->toPlainText().trimmed();
+    if (!desc.isEmpty())
+        msg += QStringLiteral("\n\n") + desc;
+
+    auto msgFile = std::make_shared<QTemporaryFile>();
+    if (!msgFile->open()) {
+        showError(tr("Commit failed"), tr("Cannot create a temporary file for the commit message."));
+        return;
+    }
+    msgFile->write(msg.toUtf8());
+    msgFile->close(); // the file stays on disk until msgFile is destroyed
+
+    m_committing = true;
+    updateCommitButton();
+    const QString repo = m_repo;
+
+    auto finish = [this](bool ok) {
+        m_committing = false;
+        if (ok) {
+            m_summary->clear();
+            m_description->clear();
+            m_excluded.clear();
+            m_statusLabel->setText(tr("Committed."));
+        }
+        updateCommitButton();
+        refresh();
+    };
+
+    const QStringList commitBase{QStringLiteral("commit"), QStringLiteral("-F"), msgFile->fileName()};
+    auto commitAll = [this, repo, commitBase, msgFile, finish] {
+        // Fallback used during a merge, where partial commits are not allowed.
+        m_git->run(repo, commitBase, [this, finish, msgFile](const GitResult &r) {
+            if (!r.ok())
+                showError(tr("Commit failed"), r.errorText());
+            finish(r.ok());
+        });
+    };
+
+    m_git->run(repo, {QStringLiteral("add"), QStringLiteral("-A"), QStringLiteral("--pathspec-from-file=-"), QStringLiteral("--pathspec-file-nul")},
+               [this, repo, commitBase, commitPaths, msgFile, finish, commitAll](const GitResult &r) {
+                   if (!r.ok()) {
+                       showError(tr("Staging failed"), r.errorText());
+                       finish(false);
+                       return;
+                   }
+                   QStringList args = commitBase;
+                   args << QStringLiteral("--pathspec-from-file=-") << QStringLiteral("--pathspec-file-nul");
+                   m_git->run(repo, args, [this, finish, commitAll, msgFile](const GitResult &r2) {
+                       if (!r2.ok() && r2.errorText().contains(QLatin1String("partial commit during a merge"))) {
+                           commitAll();
+                           return;
+                       }
+                       if (!r2.ok())
+                           showError(tr("Commit failed"), r2.errorText());
+                       finish(r2.ok());
+                   }, nulJoin(commitPaths));
+               },
+               nulJoin(addPaths));
+}
+
+void MainWindow::changesContextMenu(const QPoint &pos)
+{
+    QList<int> indexes;
+    for (QListWidgetItem *it : m_changesList->selectedItems())
+        indexes << it->data(kRoleIndex).toInt();
+    if (indexes.isEmpty())
+        return;
+    const FileChange first = m_changes[indexes.first()];
+
+    QMenu menu(this);
+    menu.addAction(indexes.size() == 1 ? tr("Discard changes…") : tr("Discard %1 files…").arg(indexes.size()),
+                   this, [this, indexes] { discardChanges(indexes); });
+    menu.addSeparator();
+    if (indexes.size() == 1) {
+        menu.addAction(tr("Open file"), this, [this, first] { openFile(absPath(first.path)); });
+        menu.addAction(fileManagerName(), this, [this, first] { openInFileManager(absPath(first.path)); });
+        menu.addAction(tr("Copy path"), this, [first] { QGuiApplication::clipboard()->setText(first.path); });
+        menu.addSeparator();
+        menu.addAction(tr("Ignore file (add to .gitignore)"), this, [this, first] { ignorePath(first.path); });
+        const QString ext = QFileInfo(first.path).suffix();
+        if (!ext.isEmpty())
+            menu.addAction(tr("Ignore all .%1 files").arg(ext), this, [this, ext] { ignorePath(QStringLiteral("*.") + ext); });
+    }
+    menu.exec(m_changesList->viewport()->mapToGlobal(pos));
+}
+
+void MainWindow::discardChanges(const QList<int> &indexes)
+{
+    QStringList rmCached, restore, trash;
+    int conflicts = 0;
+    for (int i : indexes) {
+        const FileChange &c = m_changes[i];
+        if (c.isConflicted()) {
+            ++conflicts;
+        } else if (c.isUntracked()) {
+            trash << c.path;
+        } else if (c.x == 'A' || c.x == 'R' || c.x == 'C') {
+            rmCached << c.path;
+            trash << c.path;
+            if (c.x == 'R' && !c.origPath.isEmpty())
+                restore << c.origPath;
+        } else {
+            restore << c.path;
+        }
+    }
+    if (rmCached.isEmpty() && restore.isEmpty() && trash.isEmpty()) {
+        if (conflicts)
+            QMessageBox::information(this, tr("Discard changes"), tr("Conflicted files must be resolved, not discarded."));
+        return;
+    }
+    const int n = static_cast<int>(indexes.size()) - conflicts;
+    if (QMessageBox::question(this, tr("Discard changes"),
+                              tr("Discard changes to %n file(s)?\n\nNew files are moved to the trash; "
+                                 "changes to tracked files cannot be undone.", nullptr, n))
+        != QMessageBox::Yes)
+        return;
+
+    const QString repo = m_repo;
+    auto doTrash = [this, repo, trash] {
+        for (const QString &p : trash) {
+            const QString abs = QDir(repo).absoluteFilePath(p);
+            if (QFileInfo::exists(abs) && !QFile::moveToTrash(abs))
+                QFile::remove(abs);
+        }
+        refresh();
+    };
+    auto doRestore = [this, repo, restore, doTrash] {
+        if (restore.isEmpty()) {
+            doTrash();
+            return;
+        }
+        m_git->run(repo, {QStringLiteral("restore"), QStringLiteral("--source=HEAD"), QStringLiteral("--staged"), QStringLiteral("--worktree"),
+                          QStringLiteral("--pathspec-from-file=-"), QStringLiteral("--pathspec-file-nul")},
+                   [this, doTrash](const GitResult &r) {
+                       if (!r.ok())
+                           showError(tr("Discard failed"), r.errorText());
+                       doTrash();
+                   },
+                   nulJoin(restore));
+    };
+    if (rmCached.isEmpty()) {
+        doRestore();
+        return;
+    }
+    m_git->run(repo, {QStringLiteral("rm"), QStringLiteral("--cached"), QStringLiteral("-f"), QStringLiteral("-q"),
+                      QStringLiteral("--pathspec-from-file=-"), QStringLiteral("--pathspec-file-nul")},
+               [this, doRestore](const GitResult &r) {
+                   if (!r.ok())
+                       showError(tr("Discard failed"), r.errorText());
+                   doRestore();
+               },
+               nulJoin(rmCached));
+}
+
+void MainWindow::ignorePath(const QString &path)
+{
+    QFile f(QDir(m_repo).filePath(QStringLiteral(".gitignore")));
+    QByteArray existing;
+    if (f.open(QIODevice::ReadOnly)) {
+        existing = f.readAll();
+        f.close();
+    }
+    if (!f.open(QIODevice::Append)) {
+        showError(tr("Ignore"), tr("Cannot write .gitignore"));
+        return;
+    }
+    if (!existing.isEmpty() && !existing.endsWith('\n'))
+        f.write("\n");
+    const QString line = path.startsWith(QLatin1String("*.")) ? path : QLatin1Char('/') + path;
+    f.write(line.toUtf8() + '\n');
+    f.close();
+    refresh();
+}
+
+// ──────────────────────────────── history ────────────────────────────────
+
+void MainWindow::onCommitSelected()
+{
+    if (m_tabs->currentIndex() != 1)
+        return;
+    const auto sel = m_historyList->selectedItems();
+    if (sel.isEmpty()) {
+        m_commitFiles->clear();
+        m_diff->setMessage(m_commits.isEmpty() ? tr("No commits yet") : tr("Select a commit to see its changes"));
+        return;
+    }
+    const QString sha = sel.first()->data(kRoleIndex).toString();
+    const bool sameCommit = (sha == m_selectedCommit) && m_commitFiles->count() > 0;
+    m_selectedCommit = sha;
+    const quint64 token = ++m_diffToken;
+    const QString repo = m_repo;
+
+    m_git->run(repo, {QStringLiteral("show"), QStringLiteral("--no-color"), QStringLiteral("--no-ext-diff"), QStringLiteral("-M"),
+                      QStringLiteral("--diff-merges=first-parent"), QStringLiteral("--format=fuller"), QStringLiteral("--stat=200"),
+                      QStringLiteral("-p"), sha},
+               [this, token, repo](const GitResult &r) {
+                   if (token != m_diffToken || repo != m_repo)
+                       return;
+                   if (r.ok())
+                       m_diff->setDiff(r.outText());
+                   else
+                       m_diff->setMessage(r.errorText());
+               });
+
+    if (sameCommit)
+        return;
+    m_commitFiles->clear();
+    m_git->run(repo, {QStringLiteral("show"), QStringLiteral("--format="), QStringLiteral("-M"), QStringLiteral("--diff-merges=first-parent"),
+                      QStringLiteral("--name-status"), QStringLiteral("-z"), sha},
+               [this, sha, repo](const GitResult &r) {
+                   if (sha != m_selectedCommit || repo != m_repo)
+                       return;
+                   QSignalBlocker block(m_commitFiles);
+                   m_commitFiles->clear();
+                   for (const FileChange &c : GitParse::nameStatus(r.out)) {
+                       auto *item = new QListWidgetItem(statusIcon(c), displayPath(c));
+                       item->setData(kRoleIndex, c.path);
+                       item->setData(kRoleOrig, c.origPath);
+                       item->setData(Qt::UserRole + 2, QChar::fromLatin1(c.x));
+                       m_commitFiles->addItem(item);
+                   }
+               });
+}
+
+void MainWindow::onCommitFileSelected()
+{
+    const auto sel = m_commitFiles->selectedItems();
+    if (sel.isEmpty() || m_selectedCommit.isEmpty())
+        return;
+    const QString path = sel.first()->data(kRoleIndex).toString();
+    const QString orig = sel.first()->data(kRoleOrig).toString();
+    QStringList args{QStringLiteral("show"), QStringLiteral("--no-color"), QStringLiteral("--no-ext-diff"), QStringLiteral("-M"),
+                     QStringLiteral("--diff-merges=first-parent"), QStringLiteral("--format="), m_selectedCommit, QStringLiteral("--")};
+    if (!orig.isEmpty())
+        args << orig;
+    args << path;
+    const quint64 token = ++m_diffToken;
+    const QString repo = m_repo;
+    m_git->run(repo, args, [this, token, repo](const GitResult &r) {
+        if (token != m_diffToken || repo != m_repo)
+            return;
+        if (r.ok())
+            m_diff->setDiff(r.outText());
+        else
+            m_diff->setMessage(r.errorText());
+    });
+}
+
+void MainWindow::historyContextMenu(const QPoint &pos)
+{
+    QListWidgetItem *item = m_historyList->itemAt(pos);
+    if (!item)
+        return;
+    const QString sha = item->data(kRoleIndex).toString();
+    QMenu menu(this);
+    menu.addAction(tr("Copy SHA"), this, [sha] { QGuiApplication::clipboard()->setText(sha); });
+    menu.addAction(tr("Create branch from this commit…"), this, [this, sha] { newBranch(sha); });
+    menu.addSeparator();
+    menu.addAction(tr("Revert this commit"), this, [this, sha] {
+        if (QMessageBox::question(this, tr("Revert commit"), tr("Create a new commit that undoes %1?").arg(sha.left(8)))
+            == QMessageBox::Yes)
+            runOp(tr("Reverting %1").arg(sha.left(8)), m_repo, {QStringLiteral("revert"), QStringLiteral("--no-edit"), sha});
+    });
+    menu.exec(m_historyList->viewport()->mapToGlobal(pos));
+}
+
+// ──────────────────────────────── branches ───────────────────────────────
+
+void MainWindow::showBranchPopup()
+{
+    QList<PopupList::Item> items;
+    if (!m_branch.isEmpty() && !m_localBranches.contains(m_branch))
+        items.append({m_branch, m_branch, tr("Unborn branch (no commits yet)"), true});
+    for (const QString &b : std::as_const(m_localBranches))
+        items.append({b, b, QString(), b == m_branch});
+    m_branchPopup->setItems(items);
+    m_branchPopup->popup(m_branchButton);
+}
+
+void MainWindow::switchBranch(const QString &name)
+{
+    if (name.isEmpty() || name == m_branch)
+        return;
+    if (optionLike(name)) {
+        showError(tr("Switch branch"), tr("Refusing to use a branch name that starts with \"-\"."));
+        return;
+    }
+    runOp(tr("Switching to %1").arg(name), m_repo, {QStringLiteral("switch"), name});
+}
+
+void MainWindow::newBranch(const QString &startPoint)
+{
+    bool ok = false;
+    const QString label = startPoint.isEmpty() ? tr("New branch name (based on current branch):")
+                                               : tr("New branch name (based on %1):").arg(startPoint.left(8));
+    QString name = QInputDialog::getText(this, tr("New branch"), label, QLineEdit::Normal, QString(), &ok).trimmed();
+    if (!ok || name.isEmpty())
+        return;
+    name.replace(QLatin1Char(' '), QLatin1Char('-'));
+    if (optionLike(name)) {
+        showError(tr("New branch"), tr("A branch name cannot start with \"-\"."));
+        return;
+    }
+    QStringList args{QStringLiteral("switch"), QStringLiteral("-c"), name};
+    if (!startPoint.isEmpty())
+        args << startPoint;
+    runOp(tr("Creating branch %1").arg(name), m_repo, args);
+}
+
+void MainWindow::deleteBranch()
+{
+    QStringList candidates = m_localBranches;
+    candidates.removeAll(m_branch);
+    if (candidates.isEmpty()) {
+        QMessageBox::information(this, tr("Delete branch"), tr("There is no other local branch to delete."));
+        return;
+    }
+    bool ok = false;
+    const QString name = QInputDialog::getItem(this, tr("Delete branch"), tr("Branch to delete:"), candidates, 0, false, &ok);
+    if (!ok || name.isEmpty() || optionLike(name))
+        return;
+    if (QMessageBox::question(this, tr("Delete branch"), tr("Delete local branch \"%1\"?").arg(name)) != QMessageBox::Yes)
+        return;
+    const QString repo = m_repo;
+    m_git->run(repo, {QStringLiteral("branch"), QStringLiteral("-d"), name}, [this, repo, name](const GitResult &r) {
+        if (r.ok()) {
+            refresh();
+            return;
+        }
+        if (!r.errorText().contains(QLatin1String("not fully merged"))) {
+            showError(tr("Delete branch"), r.errorText());
+            return;
+        }
+        if (QMessageBox::warning(this, tr("Delete branch"),
+                                 tr("\"%1\" has commits that are not merged anywhere.\nDelete it anyway?").arg(name),
+                                 QMessageBox::Yes | QMessageBox::No)
+            == QMessageBox::Yes)
+            runOp(tr("Deleting %1").arg(name), repo, {QStringLiteral("branch"), QStringLiteral("-D"), name});
+    });
+}
+
+void MainWindow::mergeBranch()
+{
+    const QString repo = m_repo;
+    m_git->run(repo, {QStringLiteral("for-each-ref"), QStringLiteral("--format=%(refname:short)"), QStringLiteral("refs/heads"), QStringLiteral("refs/remotes")},
+               [this, repo](const GitResult &r) {
+                   QStringList refs;
+                   for (const QString &x : r.outText().split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+                       const QString t = x.trimmed();
+                       if (t != m_branch && !t.endsWith(QLatin1String("/HEAD")) && !m_remotes.contains(t))
+                           refs << t;
+                   }
+                   if (refs.isEmpty())
+                       return;
+                   bool ok = false;
+                   const QString name = QInputDialog::getItem(this, tr("Merge"),
+                                                              tr("Merge into %1:").arg(m_branch.isEmpty() ? tr("HEAD") : m_branch),
+                                                              refs, 0, false, &ok);
+                   if (ok && !name.isEmpty() && !optionLike(name))
+                       runOp(tr("Merging %1").arg(name), repo, {QStringLiteral("merge"), QStringLiteral("--no-edit"), name});
+               });
+}
+
+void MainWindow::checkoutRemoteBranch()
+{
+    const QString repo = m_repo;
+    m_git->run(repo, {QStringLiteral("for-each-ref"), QStringLiteral("--format=%(refname:short)"), QStringLiteral("refs/remotes")},
+               [this, repo](const GitResult &r) {
+                   QStringList refs;
+                   for (const QString &x : r.outText().split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+                       const QString t = x.trimmed();
+                       if (!t.endsWith(QLatin1String("/HEAD")) && !m_remotes.contains(t))
+                           refs << t;
+                   }
+                   if (refs.isEmpty()) {
+                       QMessageBox::information(this, tr("Checkout remote branch"), tr("No remote branches. Try Fetch first."));
+                       return;
+                   }
+                   bool ok = false;
+                   const QString ref = QInputDialog::getItem(this, tr("Checkout remote branch"), tr("Remote branch:"), refs, 0, false, &ok);
+                   if (!ok || ref.isEmpty())
+                       return;
+                   const QString local = ref.section(QLatin1Char('/'), 1);
+                   if (optionLike(ref) || optionLike(local)) {
+                       showError(tr("Checkout remote branch"), tr("Refusing to use a branch name that starts with \"-\"."));
+                       return;
+                   }
+                   if (m_localBranches.contains(local))
+                       runOp(tr("Switching to %1").arg(local), repo, {QStringLiteral("switch"), local});
+                   else
+                       runOp(tr("Checking out %1").arg(ref), repo,
+                             {QStringLiteral("switch"), QStringLiteral("--track"), QStringLiteral("-c"), local, ref});
+               });
+}
+
+// ───────────────────────────── remote / misc ─────────────────────────────
+
+QString MainWindow::remoteName() const
+{
+    if (m_remotes.contains(QStringLiteral("origin")))
+        return QStringLiteral("origin");
+    return m_remotes.value(0);
+}
+
+void MainWindow::updateSyncButton()
+{
+    if (m_repo.isEmpty()) {
+        m_syncMode = SyncMode::None;
+        m_syncButton->setIconKind(Icons::Fetch);
+        m_syncButton->setTitle(tr("Fetch"));
+        m_syncButton->setSubtitle(tr("No repository"));
+        m_syncButton->setEnabled(false);
+        return;
+    }
+    m_syncButton->setEnabled(m_opsRunning == 0);
+
+    QString lastFetched = tr("Never fetched");
+    if (!m_gitDir.isEmpty()) {
+        const QFileInfo fh(QDir(m_gitDir).filePath(QStringLiteral("FETCH_HEAD")));
+        if (fh.exists())
+            lastFetched = tr("Last fetched %1").arg(GitParse::relativeTime(fh.lastModified().toString(Qt::ISODate)));
+    }
+
+    if (m_remotes.isEmpty()) {
+        m_syncMode = SyncMode::AddRemote;
+        m_syncButton->setIconKind(Icons::Remote);
+        m_syncButton->setTitle(tr("Add remote"));
+        m_syncButton->setSubtitle(tr("Connect this repository to a server"));
+    } else if (m_hasHead && !m_hasUpstream && !m_branch.isEmpty()) {
+        m_syncMode = SyncMode::Publish;
+        m_syncButton->setIconKind(Icons::Publish);
+        m_syncButton->setTitle(tr("Publish branch"));
+        m_syncButton->setSubtitle(tr("Push %1 to %2").arg(m_branch, remoteName()));
+    } else if (m_behind > 0) {
+        m_syncMode = SyncMode::Pull;
+        m_syncButton->setIconKind(Icons::Pull);
+        QString t = tr("Pull %1").arg(remoteName());
+        m_syncButton->setTitle(t + QStringLiteral("   \u2193%1").arg(m_behind)
+                               + (m_ahead > 0 ? QStringLiteral(" \u2191%1").arg(m_ahead) : QString()));
+        m_syncButton->setSubtitle(lastFetched);
+    } else if (m_ahead > 0) {
+        m_syncMode = SyncMode::Push;
+        m_syncButton->setIconKind(Icons::Push);
+        m_syncButton->setTitle(tr("Push %1").arg(remoteName()) + QStringLiteral("   \u2191%1").arg(m_ahead));
+        m_syncButton->setSubtitle(lastFetched);
+    } else {
+        m_syncMode = SyncMode::Fetch;
+        m_syncButton->setIconKind(Icons::Fetch);
+        m_syncButton->setTitle(tr("Fetch %1").arg(remoteName()));
+        m_syncButton->setSubtitle(lastFetched);
+    }
+    if (m_opsRunning > 0)
+        m_syncButton->setSubtitle(tr("Working…"));
+}
+
+void MainWindow::syncPrimary()
+{
+    switch (m_syncMode) {
+    case SyncMode::AddRemote:
+        if (!AccountStore::instance().accounts().isEmpty())
+            publishToHosting();
+        else
+            addRemote();
+        break;
+    case SyncMode::Publish:
+    case SyncMode::Push: push(); break;
+    case SyncMode::Pull: pull(); break;
+    case SyncMode::Fetch: fetch(); break;
+    case SyncMode::None: break;
+    }
+}
+
+void MainWindow::fetch()
+{
+    if (m_remotes.isEmpty()) {
+        addRemote();
+        return;
+    }
+    runOp(tr("Fetching %1").arg(remoteName()), m_repo,
+          {QStringLiteral("fetch"), QStringLiteral("--prune"), QStringLiteral("--progress"), remoteName()});
+}
+
+void MainWindow::pull()
+{
+    runOp(tr("Pulling"), m_repo, {QStringLiteral("pull"), QStringLiteral("--progress")});
+}
+
+void MainWindow::push()
+{
+    if (m_remotes.isEmpty()) {
+        addRemote();
+        return;
+    }
+    if (m_branch.isEmpty()) {
+        QMessageBox::information(this, tr("Push"), tr("You are on a detached HEAD. Create a branch first."));
+        return;
+    }
+    if (!m_hasUpstream)
+        runOp(tr("Publishing %1").arg(m_branch), m_repo,
+              {QStringLiteral("push"), QStringLiteral("--progress"), QStringLiteral("-u"), remoteName(), m_branch});
+    else
+        runOp(tr("Pushing"), m_repo, {QStringLiteral("push"), QStringLiteral("--progress")});
+}
+
+void MainWindow::addRemote()
+{
+    bool ok = false;
+    const QString url = QInputDialog::getText(this, tr("Add remote"), tr("Remote URL:"), QLineEdit::Normal, QString(), &ok).trimmed();
+    if (!ok || url.isEmpty())
+        return;
+    const QString name = m_remotes.contains(QStringLiteral("origin"))
+                             ? QInputDialog::getText(this, tr("Add remote"), tr("Remote name:"), QLineEdit::Normal, QStringLiteral("upstream"), &ok).trimmed()
+                             : QStringLiteral("origin");
+    if (!ok || name.isEmpty())
+        return;
+    runOp(tr("Adding remote %1").arg(name), m_repo, {QStringLiteral("remote"), QStringLiteral("add"), name, url});
+}
+
+void MainWindow::stash()
+{
+    runOp(tr("Stashing changes"), m_repo,
+          {QStringLiteral("stash"), QStringLiteral("push"), QStringLiteral("-u"), QStringLiteral("-m"), QStringLiteral("GitDesk Qt stash")});
+}
+
+void MainWindow::stashPop()
+{
+    runOp(tr("Restoring stash"), m_repo, {QStringLiteral("stash"), QStringLiteral("pop")});
+}
+
+void MainWindow::openInFileManager(const QString &path)
+{
+    const QString target = path.isEmpty() ? m_repo : path;
+    if (target.isEmpty())
+        return;
+    const QFileInfo fi(target);
+#if defined(Q_OS_WIN)
+    if (fi.isFile()) {
+        QProcess::startDetached(QStringLiteral("explorer.exe"), {QStringLiteral("/select,"), QDir::toNativeSeparators(target)});
+        return;
+    }
+#elif defined(Q_OS_MACOS)
+    if (fi.isFile()) {
+        QProcess::startDetached(QStringLiteral("open"), {QStringLiteral("-R"), target});
+        return;
+    }
+#endif
+    // Linux & others: open the containing folder with the default file manager (xdg-open).
+    QDesktopServices::openUrl(QUrl::fromLocalFile(fi.isFile() ? fi.path() : target));
+}
+
+void MainWindow::openTerminal()
+{
+    if (m_repo.isEmpty())
+        return;
+#if defined(Q_OS_WIN)
+    QProcess p;
+    p.setWorkingDirectory(m_repo);
+    p.setProgram(QStringLiteral("cmd.exe"));
+    p.setArguments({QStringLiteral("/K")});
+    p.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *a) { a->flags |= CREATE_NEW_CONSOLE; });
+    p.startDetached();
+#elif defined(Q_OS_MACOS)
+    QProcess::startDetached(QStringLiteral("open"), {QStringLiteral("-a"), QStringLiteral("Terminal"), m_repo});
+#else
+    // Try $TERMINAL first, then common Linux terminal emulators.
+    struct Term { QString exe; QStringList args; };
+    QList<Term> terms;
+    if (const QString env = qEnvironmentVariable("TERMINAL"); !env.isEmpty())
+        terms.append({env, {}});
+    terms.append({QStringLiteral("x-terminal-emulator"), {}});
+    terms.append({QStringLiteral("gnome-terminal"), {QStringLiteral("--working-directory=") + m_repo}});
+    terms.append({QStringLiteral("konsole"), {QStringLiteral("--workdir"), m_repo}});
+    terms.append({QStringLiteral("xfce4-terminal"), {QStringLiteral("--working-directory=") + m_repo}});
+    terms.append({QStringLiteral("kitty"), {QStringLiteral("--directory"), m_repo}});
+    terms.append({QStringLiteral("alacritty"), {QStringLiteral("--working-directory"), m_repo}});
+    terms.append({QStringLiteral("tilix"), {QStringLiteral("--working-directory=") + m_repo}});
+    terms.append({QStringLiteral("xterm"), {}});
+    for (const Term &t : std::as_const(terms)) {
+        const QString exe = QStandardPaths::findExecutable(t.exe);
+        if (!exe.isEmpty() && QProcess::startDetached(exe, t.args, m_repo))
+            return;
+    }
+    showError(tr("Open in terminal"), tr("No terminal emulator found. Set the TERMINAL environment variable."));
+#endif
+}
+
+void MainWindow::runOp(const QString &label, const QString &workDir, const QStringList &args, std::function<void()> onSuccess)
+{
+    ++m_opsRunning;
+    updateSyncButton();
+    m_statusLabel->setText(label + QStringLiteral("…"));
+    m_git->run(workDir, args, [this, label, onSuccess](const GitResult &r) {
+        --m_opsRunning;
+        if (r.ok()) {
+            m_statusLabel->setText(label + QStringLiteral(" — ") + tr("done"));
+            if (onSuccess)
+                onSuccess();
+        } else {
+            m_statusLabel->setText(label + QStringLiteral(" — ") + tr("failed"));
+            showError(label, r.errorText());
+        }
+        updateSyncButton();
+        refresh();
+    }, {}, true);
+}
+
+void MainWindow::showError(const QString &title, const QString &text)
+{
+    if (text.contains(QLatin1String("Please tell me who you are")) || text.contains(QLatin1String("empty ident name"))) {
+        if (QMessageBox::question(this, title,
+                                  tr("Git does not know your name and email yet, so it cannot create commits.\n\n"
+                                     "Set them now?"))
+            == QMessageBox::Yes)
+            editGitConfig(true);
+        return;
+    }
+    QMessageBox box(QMessageBox::Warning, title, text, QMessageBox::Ok, this);
+    box.setTextFormat(Qt::PlainText); // git / server output is never rendered as markup
+    box.setTextInteractionFlags(Qt::TextSelectableByMouse);
+    box.exec();
+}
+
+void MainWindow::editGitConfig(bool global)
+{
+    if (!global && m_repo.isEmpty())
+        return;
+    GitConfigDialog dlg(m_git, global ? GitConfigDialog::Scope::Global : GitConfigDialog::Scope::Local, m_repo, this);
+    if (dlg.exec() == QDialog::Accepted)
+        refresh();
+}
+
+void MainWindow::publishToHosting()
+{
+    if (m_repo.isEmpty())
+        return;
+    if (AccountStore::instance().accounts().isEmpty()) {
+        if (QMessageBox::question(this, tr("Publish repository"),
+                                  tr("No GitHub or GitLab account is connected yet.\n\nConnect one now?"))
+            == QMessageBox::Yes)
+            AccountsDialog(this).exec();
+        if (AccountStore::instance().accounts().isEmpty())
+            return;
+    }
+    if (m_remotes.contains(QStringLiteral("origin"))) {
+        QMessageBox::information(this, tr("Publish repository"),
+                                 tr("This repository already has a remote named \"origin\"."));
+        return;
+    }
+    PublishDialog dlg(QFileInfo(m_repo).fileName(), this);
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+    const HostedRepo r = dlg.created();
+    const QString repo = m_repo;
+    runOp(tr("Adding remote origin"), repo, {QStringLiteral("remote"), QStringLiteral("add"), QStringLiteral("origin"), r.cloneUrl},
+          [this, repo] {
+              if (repo != m_repo || !m_hasHead || m_branch.isEmpty())
+                  return;
+              runOp(tr("Publishing %1").arg(m_branch), repo,
+                    {QStringLiteral("push"), QStringLiteral("--progress"), QStringLiteral("-u"), QStringLiteral("origin"),
+                     QStringLiteral("HEAD")});
+          });
+}
+
+void MainWindow::openRemoteInBrowser(bool pullRequest)
+{
+    if (m_repo.isEmpty())
+        return;
+    if (m_remotes.isEmpty()) {
+        QMessageBox::information(this, windowTitle(), tr("This repository has no remote yet."));
+        return;
+    }
+    if (pullRequest && (m_branch.isEmpty() || !m_hasUpstream)) {
+        QMessageBox::information(this, tr("Create pull request"),
+                                 tr("Push (publish) the current branch first, then create the pull request."));
+        return;
+    }
+    const QString branch = m_branch;
+    m_git->run(m_repo, {QStringLiteral("remote"), QStringLiteral("get-url"), QStringLiteral("--"), remoteName()},
+               [this, pullRequest, branch](const GitResult &r) {
+                   const RemoteUrl remote = RemoteUrl::parse(r.outText().trimmed());
+                   if (!r.ok() || !remote.valid()) {
+                       showError(windowTitle(), tr("Cannot work out a web address for this remote:\n%1").arg(r.outText().trimmed()));
+                       return;
+                   }
+                   QDesktopServices::openUrl(QUrl(pullRequest ? Hosting::newPullRequestUrl(remote, branch)
+                                                              : Hosting::repoWebUrl(remote)));
+               });
+}
+
+void MainWindow::openFile(const QString &path)
+{
+    // Files come from the repository, i.e. possibly from someone else: opening a script or
+    // executable with the default handler would run it, so ask first.
+    static const QStringList risky{
+        QStringLiteral("exe"), QStringLiteral("com"), QStringLiteral("bat"), QStringLiteral("cmd"), QStringLiteral("ps1"),
+        QStringLiteral("psm1"), QStringLiteral("vbs"), QStringLiteral("vbe"), QStringLiteral("js"), QStringLiteral("jse"),
+        QStringLiteral("wsf"), QStringLiteral("wsh"), QStringLiteral("msi"), QStringLiteral("msp"), QStringLiteral("scr"),
+        QStringLiteral("pif"), QStringLiteral("lnk"), QStringLiteral("url"), QStringLiteral("hta"), QStringLiteral("cpl"),
+        QStringLiteral("jar"), QStringLiteral("reg"), QStringLiteral("inf"), QStringLiteral("scf"), QStringLiteral("sh"),
+        QStringLiteral("run"), QStringLiteral("desktop"), QStringLiteral("appimage"), QStringLiteral("command"),
+        QStringLiteral("app")};
+    const QFileInfo fi(path);
+    bool canRun = risky.contains(fi.suffix().toLower());
+#ifndef Q_OS_WIN
+    canRun = canRun || (fi.isFile() && fi.isExecutable());
+#endif
+    if (canRun) {
+        QMessageBox box(QMessageBox::Warning, tr("Open file"),
+                        tr("\"%1\" can run programs on this computer.\nOpen it only if you trust where it came from.\n\n"
+                           "Open anyway?").arg(fi.fileName()),
+                        QMessageBox::Yes | QMessageBox::No, this);
+        box.setTextFormat(Qt::PlainText);
+        box.setDefaultButton(QMessageBox::No);
+        if (box.exec() != QMessageBox::Yes)
+            return;
+    }
+    QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+}

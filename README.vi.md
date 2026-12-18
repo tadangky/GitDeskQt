@@ -1,0 +1,108 @@
+# GitDesk Qt
+
+[English](README.md) | **Tiếng Việt**
+
+Git client gọn nhẹ viết bằng C++ / Qt 6 Widgets, chạy trên **Windows và Linux** (macOS cũng build được).
+Mọi thao tác đều gọi `git` CLI bất đồng bộ qua `QProcess`, nên giao diện không bao giờ bị treo.
+RAM khi mở một repo: khoảng 45–50 MB.
+
+## Build trên Windows (Qt 6.12 MinGW tại C:\Qt)
+
+```
+build.bat
+```
+
+Kết quả: `build\GitDeskQt.exe`. Script đã chạy windeployqt, nên copy cả thư mục `build` đi đâu cũng chạy được.
+
+## Build trên Linux
+
+Cần Qt **≥ 6.4**, CMake, trình biên dịch C++17 và git.
+
+```bash
+# Ubuntu 24.04+ / Debian 12+
+sudo apt install build-essential cmake ninja-build qt6-base-dev git qtkeychain-qt6-dev
+# Fedora
+sudo dnf install gcc-c++ cmake ninja-build qt6-qtbase-devel git qtkeychain-qt6-devel
+# Arch
+sudo pacman -S base-devel cmake ninja qt6-base git qtkeychain-qt6
+
+chmod +x build.sh
+./build.sh
+./build-linux/GitDeskQt
+
+# (tuỳ chọn) cài vào hệ thống + thêm vào menu ứng dụng
+sudo cmake --install build-linux
+```
+
+Nếu distro chỉ có Qt cũ hơn 6.4 (vd. Ubuntu 22.04), cài Qt bằng Qt Online Installer rồi chạy:
+`QT_DIR=~/Qt/6.12.0/gcc_64 ./build.sh`
+
+Trên Linux, "Open in terminal" thử lần lượt `$TERMINAL`, x-terminal-emulator, gnome-terminal, konsole,
+xfce4-terminal, kitty, alacritty, tilix, xterm. File mới bị discard được đưa vào Trash của desktop.
+
+Nếu không có gói QtKeychain, CMake tự tải QtKeychain 0.14.0 (kiểm tra SHA-256 cố định) rồi build;
+khi đó cần thêm `pkg-config` và libsecret (`libsecret-1-dev`). Trên Windows việc này tự động ở lần `build.bat` đầu tiên.
+
+## Tính năng
+
+- Thanh trên cùng: chọn repository / branch (popup có ô lọc), nút đồng bộ thông minh
+  (Add remote / Publish branch / Pull ↓n / Push ↑n / Fetch, kèm "Last fetched …")
+- Tab **Changes**: file thay đổi kèm checkbox, commit chỉ những file được chọn (Ctrl+Enter),
+  discard (file mới vào Trash/Recycle Bin), thêm vào .gitignore
+- Tab **History**: 500 commit gần nhất, xem file và diff từng commit, copy SHA, revert, tạo branch từ commit
+- Diff có hai chế độ **Unified** và **Split** (hai cột song song). Chuyển bằng nút trên đầu khung diff
+  hoặc Ctrl+Shift+D. Chế độ Split ghép cặp dòng bị xóa với dòng được thêm và tô đậm phần thay đổi
+  trong dòng. Khung diff có số dòng cũ/mới và tổng số dòng +/−.
+- Branch: chuyển, tạo, xóa, merge, checkout branch remote; stash / pop
+- Theme Sáng / Tối / Theo hệ thống (View → Theme), thanh tiêu đề Windows đổi màu theo
+- **Tài khoản GitHub / GitLab** (File → Accounts…), kể cả GitHub Enterprise / GitLab tự host, kết nối bằng
+  personal access token. Token chỉ được lưu trong kho mật khẩu của hệ điều hành (Windows Credential Manager,
+  Secret Service / KWallet, macOS Keychain) qua QtKeychain và được dùng cho clone / fetch / pull / push qua HTTPS
+  tới host đó. Có tài khoản thì chọn được repo để clone, publish repo local (tạo repo trên server, thêm `origin`,
+  push), mở repo trên trình duyệt (Ctrl+Shift+G) và tạo pull / merge request cho branch hiện tại (Ctrl+R).
+- Chỉnh git config cho cả máy (File → Git settings for this computer…, Ctrl+,) và cho từng repo
+  (Repository → Repository git settings…): tên/email, line ending, kiểu pull và mọi key khác
+- Tự refresh khi cửa sổ được focus lại (F5 để refresh tay)
+
+## Dữ liệu được lưu ở đâu
+
+Danh sách repo, repo mở gần nhất, theme và bố cục cửa sổ được lưu trong một file INI:
+
+- Windows: `%APPDATA%\GitDeskQt\GitDesk Qt.ini`
+- Linux: `~/.config/GitDeskQt/GitDesk Qt.ini`
+
+File → Open app settings folder mở thư mục này. Đặt biến môi trường `GITDESK_CONFIG_DIR` để dùng thư mục khác (tiện khi test).
+
+## Hạn chế
+
+- Pull / merge request được tạo và review trên trình duyệt; chưa có danh sách PR trong app.
+- Host chưa kết nối tài khoản thì dùng credential helper của git (Git Credential Manager, SSH key…).
+- Chưa có stage từng dòng/hunk, giao diện giải quyết conflict, rebase, cherry-pick, amend, tag.
+- Chưa có tô màu cú pháp và diff ảnh.
+
+## Ghi chú bảo mật
+
+- Token không bao giờ nằm trong file settings, biến môi trường hay dòng lệnh. Khi git cần đăng nhập vào host đã
+  kết nối, git chạy chính file exe này làm `GIT_ASKPASS`; nó đọc token từ kho mật khẩu và chỉ trả lời cho URL
+  `https://` đúng host đó.
+- Gọi API chỉ tới `https://<host của tài khoản>` và không đi theo redirect sang host khác.
+- Mở file script / file chạy được trong repo sẽ hỏi xác nhận trước.
+- Như mọi git client, mở một repo là chạy git trong đó: chỉ thêm thư mục bạn tin tưởng
+  (`.git/config` và hook của repo có thể chạy lệnh).
+
+## Cấu trúc
+
+| File | Vai trò |
+|---|---|
+| `src/GitRunner.*` | Chạy git bất đồng bộ, truyền pathspec qua stdin |
+| `src/GitTypes.*` | Parse output `status -z`, `log`, `--name-status -z` |
+| `src/Theme.*` | Bảng màu sáng/tối + stylesheet |
+| `src/Icons.*` | Icon vector vẽ bằng QPainter (không cần file ảnh) |
+| `src/Widgets.*` | HeaderButton, PopupList, delegate cho danh sách commit / file |
+| `src/DiffView.*` | Khung diff: chế độ unified (QPlainTextEdit + cột số dòng) và split (tự vẽ) |
+| `src/CloneDialog.*` | Hộp thoại clone |
+| `src/GitConfigDialog.*` | Chỉnh git config cho cả máy / từng repo |
+| `src/Hosting.*` | Tài khoản (QtKeychain), gọi API GitHub / GitLab, askpass |
+| `src/HostingDialogs.*` | Hộp thoại tài khoản, chọn repo, publish |
+| `src/MainWindow.*` | Giao diện chính và luồng thao tác |
+| `packaging/linux/` | File `.desktop` cho menu ứng dụng Linux |
