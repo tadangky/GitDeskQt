@@ -8,6 +8,7 @@
 #include <QEvent>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLocale>
 #include <QMouseEvent>
 #include <QMenu>
 #include <QPainter>
@@ -22,7 +23,7 @@ static constexpr qsizetype kMaxDiffChars = 4 * 1024 * 1024;
 
 namespace {
 
-enum LineType { LtContext = 0, LtAdded, LtRemoved, LtHunk, LtMeta };
+enum LineType { LtContext = 0, LtAdded, LtRemoved, LtHunk, LtMeta, LtFile };
 
 const QRegularExpression &hunkRe()
 {
@@ -44,6 +45,71 @@ bool isMetaLine(const QString &t)
         if (t.startsWith(QLatin1String(p)))
             return true;
     return false;
+}
+
+// Lines of git's per-file header that say nothing a reader needs (the file list already shows the
+// path and status): they are hidden, and the "diff --git" line becomes a plain file title. The line
+// count never changes, so line indexes (used for partial commits) stay those of the original diff.
+QVector<DiffLineRole> displayRoles(QStringList &lines)
+{
+    QVector<DiffLineRole> roles(lines.size(), DiffLineRole::Normal);
+    int files = 0;
+    for (const QString &l : lines)
+        if (isFileHeader(l))
+            ++files;
+    auto stripPrefix = [](QString p) {
+        if (p.size() > 2 && p.startsWith(QLatin1Char('"')) && p.endsWith(QLatin1Char('"')))
+            p = p.mid(1, p.size() - 2);
+        if (p.startsWith(QLatin1String("a/")) || p.startsWith(QLatin1String("b/")))
+            p = p.mid(2);
+        return p;
+    };
+    for (qsizetype i = 0; i < lines.size(); ++i) {
+        if (!isFileHeader(lines[i]))
+            continue;
+        QString oldPath, newPath, renameFrom, renameTo;
+        qsizetype j = i + 1;
+        for (; j < lines.size(); ++j) {
+            const QString &l = lines[j];
+            if (isFileHeader(l) || l.startsWith(QLatin1String("@@")) || !isMetaLine(l))
+                break;
+            if (l.startsWith(QLatin1String("--- ")))
+                oldPath = stripPrefix(l.mid(4));
+            else if (l.startsWith(QLatin1String("+++ ")))
+                newPath = stripPrefix(l.mid(4));
+            else if (l.startsWith(QLatin1String("rename from ")) || l.startsWith(QLatin1String("copy from ")))
+                renameFrom = l.mid(l.indexOf(QLatin1String("from ")) + 5);
+            else if (l.startsWith(QLatin1String("rename to ")) || l.startsWith(QLatin1String("copy to ")))
+                renameTo = l.mid(l.indexOf(QLatin1String("to ")) + 3);
+            // Kept: mode changes and "Binary files … differ" carry information.
+            if (!l.startsWith(QLatin1String("old mode")) && !l.startsWith(QLatin1String("new mode"))
+                && !l.startsWith(QLatin1String("Binary files")))
+                roles[j] = DiffLineRole::Hidden;
+        }
+        QString title;
+        if (!renameFrom.isEmpty() && !renameTo.isEmpty())
+            title = renameFrom + QStringLiteral("  →  ") + renameTo;
+        else if (!newPath.isEmpty() && newPath != QLatin1String("/dev/null"))
+            title = newPath;
+        else if (!oldPath.isEmpty() && oldPath != QLatin1String("/dev/null"))
+            title = oldPath;
+        else {
+            const QString &h = lines[i];
+            if (h.startsWith(QLatin1String("diff --git "))) {
+                const QString rest = h.mid(11); // "a/X b/X": both halves equal when there is no rename
+                title = stripPrefix(rest.left((rest.size() - 1) / 2));
+            } else if (h.startsWith(QLatin1String("new file: ")) || h.startsWith(QLatin1String("diff --cc "))) {
+                title = h.mid(10); // pseudo diffs built by the main window
+            } else {
+                title = h;
+            }
+        }
+        lines[i] = title;
+        // One file: the title would only repeat what the file list shows.
+        roles[i] = files > 1 ? DiffLineRole::FileTitle : DiffLineRole::Hidden;
+        i = j - 1;
+    }
+    return roles;
 }
 
 QFont monoFont()
@@ -173,12 +239,12 @@ void UnifiedDiffView::clearDiff()
     layoutChildren();
 }
 
-void UnifiedDiffView::setDiff(const QString &text, bool keepScroll)
+void UnifiedDiffView::setDiff(const QStringList &lines, const QVector<DiffLineRole> &roles, bool keepScroll)
 {
     const int h = horizontalScrollBar()->value();
     const int v = verticalScrollBar()->value();
-    setPlainText(text);
-    classifyLines();
+    setPlainText(lines.join(QLatin1Char('\n')));
+    classifyLines(roles);
     layoutChildren();
     if (keepScroll) {
         horizontalScrollBar()->setValue(h);
@@ -188,8 +254,9 @@ void UnifiedDiffView::setDiff(const QString &text, bool keepScroll)
     m_gutter->update();
 }
 
-void UnifiedDiffView::classifyLines()
+void UnifiedDiffView::classifyLines(const QVector<DiffLineRole> &roles)
 {
+    bool anyHidden = false;
     const int n = document()->blockCount();
     m_oldNo.fill(0, n);
     m_newNo.fill(0, n);
@@ -199,7 +266,22 @@ void UnifiedDiffView::classifyLines()
     for (QTextBlock b = document()->begin(); b.isValid(); b = b.next(), ++i) {
         const QString t = b.text();
         LineType type = LtContext;
-        if (isFileHeader(t)) {
+        const DiffLineRole role = i < roles.size() ? roles[i] : DiffLineRole::Normal;
+        if (role == DiffLineRole::Hidden) {
+            type = LtMeta;
+            if (!t.startsWith(QLatin1Char('\\')))
+                inHunk = false;
+            b.setVisible(false);
+            anyHidden = true;
+        } else if (role == DiffLineRole::FileTitle) {
+            type = LtFile;
+            inHunk = false;
+            QTextCursor cur(b);
+            cur.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
+            QTextCharFormat bold;
+            bold.setFontWeight(QFont::Bold);
+            cur.mergeCharFormat(bold);
+        } else if (isFileHeader(t)) {
             type = LtMeta;
             inHunk = false;
         } else if (t.startsWith(QLatin1String("@@"))) {
@@ -228,6 +310,8 @@ void UnifiedDiffView::classifyLines()
         b.setUserState(type);
     }
     m_digits = maxNo > 0 ? qMax(3, int(QString::number(maxNo).size())) : 0;
+    if (anyHidden)
+        document()->markContentsDirty(0, document()->characterCount());
 }
 
 int UnifiedDiffView::gutterWidth() const
@@ -274,6 +358,8 @@ void UnifiedDiffView::gutterPressed(int y)
         return;
     const QPointF off = contentOffset();
     for (QTextBlock b = firstVisibleBlock(); b.isValid(); b = b.next()) {
+        if (!b.isVisible())
+            continue;
         const QRectF r = blockBoundingGeometry(b).translated(off);
         if (r.top() > y)
             break;
@@ -295,6 +381,8 @@ void UnifiedDiffView::paintGutter(QPaintEvent *e)
     const int half = (w - 4) / 2;
     const QPointF off = contentOffset();
     for (QTextBlock b = firstVisibleBlock(); b.isValid(); b = b.next()) {
+        if (!b.isVisible())
+            continue;
         const QRectF r = blockBoundingGeometry(b).translated(off);
         if (r.top() > e->rect().bottom())
             break;
@@ -309,7 +397,7 @@ void UnifiedDiffView::paintGutter(QPaintEvent *e)
             p.fillRect(row, m_c.gutterRemoved);
         else if (type == LtHunk)
             p.fillRect(row, m_c.hunk);
-        else if (type == LtMeta)
+        else if (type == LtMeta || type == LtFile)
             p.fillRect(row, m_c.meta);
         const int i = b.blockNumber();
         if (i < m_oldNo.size()) {
@@ -333,6 +421,8 @@ void UnifiedDiffView::paintEvent(QPaintEvent *e)
         const qreal width = viewport()->width();
         const int bottom = e->rect().bottom();
         for (QTextBlock b = firstVisibleBlock(); b.isValid(); b = b.next()) {
+            if (!b.isVisible())
+                continue;
             const QRectF r = blockBoundingGeometry(b).translated(off);
             if (r.top() > bottom)
                 break;
@@ -343,7 +433,8 @@ void UnifiedDiffView::paintEvent(QPaintEvent *e)
             case LtAdded: bg = &m_c.added; break;
             case LtRemoved: bg = &m_c.removed; break;
             case LtHunk: bg = &m_c.hunk; break;
-            case LtMeta: bg = &m_c.meta; break;
+            case LtMeta:
+            case LtFile: bg = &m_c.meta; break;
             default: break;
             }
             if (bg)
@@ -376,11 +467,11 @@ void SplitDiffView::clearDiff()
     viewport()->update();
 }
 
-void SplitDiffView::setDiff(const QString &text, bool keepScroll)
+void SplitDiffView::setDiff(const QStringList &lines, const QVector<DiffLineRole> &roles, bool keepScroll)
 {
     const int h = horizontalScrollBar()->value();
     const int v = verticalScrollBar()->value();
-    build(text);
+    build(lines, roles);
     m_selSide = m_selAnchor = m_selEnd = -1;
     updateScrollBars();
     horizontalScrollBar()->setValue(keepScroll ? h : 0);
@@ -388,7 +479,7 @@ void SplitDiffView::setDiff(const QString &text, bool keepScroll)
     viewport()->update();
 }
 
-void SplitDiffView::build(const QString &text)
+void SplitDiffView::build(const QStringList &lines, const QVector<DiffLineRole> &roles)
 {
     m_rows.clear();
     m_maxChars = 0;
@@ -443,11 +534,20 @@ void SplitDiffView::build(const QString &text)
         adds.clear();
     };
 
-    const QStringList lines = text.split(QLatin1Char('\n'));
     m_rows.reserve(lines.size());
     for (const QString &t : lines) {
         ++lineNo;
-        if (isFileHeader(t)) {
+        const DiffLineRole role = lineNo < roles.size() ? roles[lineNo] : DiffLineRole::Normal;
+        if (role == DiffLineRole::Hidden) {
+            if (!t.startsWith(QLatin1Char('\\')))
+                inHunk = false;
+            continue;
+        }
+        if (role == DiffLineRole::FileTitle) {
+            flush();
+            inHunk = false;
+            pushSpan(t, Meta);
+        } else if (isFileHeader(t)) {
             flush();
             inHunk = false;
             pushSpan(t, Meta);
@@ -807,6 +907,9 @@ DiffView::DiffView(QWidget *parent)
         b->setAutoExclusive(true);
         b->setCursor(Qt::PointingHandCursor);
         b->setFocusPolicy(Qt::NoFocus);
+        QSizePolicy sp = b->sizePolicy();
+        sp.setRetainSizeWhenHidden(true); // the header keeps its height when an image hides them
+        b->setSizePolicy(sp);
         h->addWidget(b);
     }
     m_unifiedBtn->setToolTip(tr("Show old and new lines in one column"));
@@ -833,6 +936,8 @@ DiffView::DiffView(QWidget *parent)
     m_stack->addWidget(m_unified);
     m_stack->addWidget(m_splitView);
     m_stack->addWidget(msgPage);
+    m_image = new ImageDiffView;
+    m_stack->addWidget(m_image);
     v->addWidget(m_stack, 1);
 
     auto clicked = [this](int line) { toggleLine(line); };
@@ -903,8 +1008,31 @@ void DiffView::toggleLine(int line)
     emit excludedLinesChanged(m_excludedLines);
 }
 
+void DiffView::setImages(const ImageVersion &before, const ImageVersion &after)
+{
+    setMessage(QString());
+    m_unifiedBtn->hide(); // no text to lay out
+    m_splitBtn->hide();
+    QString html;
+    if (before.present && after.present && before.bytes > 0 && after.bytes > 0) {
+        const qint64 d = after.bytes - before.bytes;
+        html = tr("Image") + QStringLiteral("&nbsp;&nbsp;<span style='color:%1'>%2</span>")
+                                 .arg(orFallback(Theme::colors().muted, QColor(Qt::gray)).name(),
+                                      (d >= 0 ? QStringLiteral("+") : QStringLiteral("&minus;"))
+                                          + QLocale().formattedDataSize(qAbs(d)));
+    } else {
+        html = tr("Image");
+    }
+    m_stats->setText(html);
+    m_image->setImages(before, after);
+    m_stack->setCurrentWidget(m_image);
+}
+
 void DiffView::setMessage(const QString &message)
 {
+    m_unifiedBtn->show();
+    m_splitBtn->show();
+    m_image->clear();
     m_text.clear();
     m_lines.clear();
     m_hasDiff = false;
@@ -926,6 +1054,9 @@ void DiffView::setDiff(QString text, bool keepScroll)
     m_text = text;
     m_lines = text.size() > kMaxDiffChars ? QStringList() : text.split(QLatin1Char('\n'));
     m_hasDiff = true;
+    m_unifiedBtn->show();
+    m_splitBtn->show();
+    m_image->clear();
     showCurrent(keepScroll);
 }
 
@@ -962,14 +1093,17 @@ void DiffView::showCurrent(bool keepScroll)
     }
     updateStats();
 
+    QStringList lines = text.split(QLatin1Char('\n'));
+    const QVector<DiffLineRole> roles = displayRoles(lines);
+
     // Only the visible renderer holds the diff; the other one is emptied to save memory.
     if (m_split) {
         m_unified->clearDiff();
-        m_splitView->setDiff(text, keepScroll);
+        m_splitView->setDiff(lines, roles, keepScroll);
         m_stack->setCurrentWidget(m_splitView);
     } else {
         m_splitView->clearDiff();
-        m_unified->setDiff(text, keepScroll);
+        m_unified->setDiff(lines, roles, keepScroll);
         m_stack->setCurrentWidget(m_unified);
     }
 }

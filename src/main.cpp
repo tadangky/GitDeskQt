@@ -2,6 +2,7 @@
 #include "MainWindow.h"
 
 #include <QApplication>
+#include <QIcon>
 #include <QSettings>
 #include <QStyleFactory>
 
@@ -49,6 +50,12 @@ int main(int argc, char *argv[])
     QApplication::setDesktopFileName(QStringLiteral("gitdesk-qt")); // Wayland/X11 window grouping
     // Fusion looks the same on Windows, Linux and macOS; colors come from Theme.
     QApplication::setStyle(QStyleFactory::create(QStringLiteral("Fusion")));
+
+    QIcon appIcon;
+    for (int size : {16, 24, 32, 48, 64, 128, 256})
+        appIcon.addFile(QStringLiteral(":/ui/icons/gitdesk-qt-%1.png").arg(size), QSize(size, size));
+    QApplication::setWindowIcon(appIcon);
+    QGuiApplication::setDesktopFileName(QStringLiteral("gitdesk-qt")); // Wayland: match the .desktop icon
 
 #ifdef Q_OS_WIN
     QFont f(QStringLiteral("Segoe UI"));

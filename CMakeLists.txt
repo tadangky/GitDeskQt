@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # 6.4 so it builds with the distro Qt on Ubuntu 24.04 LTS; newer-only APIs are guarded in code.
-find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets Network)
+find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets Network Svg)
 
 qt_standard_project_setup()
 
@@ -54,6 +54,8 @@ qt_add_executable(GitDeskQt
     src/CloneDialog.cpp
     src/CommitHeader.h
     src/CommitHeader.cpp
+    src/ImageDiffView.h
+    src/ImageDiffView.cpp
     src/GitConfigDialog.h
     src/GitConfigDialog.cpp
     src/Hosting.h
@@ -77,7 +79,19 @@ qt_add_resources(GitDeskQt "ui_images"
     FILES
         resources/check.png
         resources/partial.png
+        resources/icons/gitdesk-qt-16.png
+        resources/icons/gitdesk-qt-24.png
+        resources/icons/gitdesk-qt-32.png
+        resources/icons/gitdesk-qt-48.png
+        resources/icons/gitdesk-qt-64.png
+        resources/icons/gitdesk-qt-128.png
+        resources/icons/gitdesk-qt-256.png
 )
+
+if(WIN32)
+    # Embeds the icon shown by Explorer, the taskbar and shortcuts.
+    target_sources(GitDeskQt PRIVATE resources/icons/gitdesk-qt.rc)
+endif()
 
 target_compile_definitions(GitDeskQt
     PRIVATE
@@ -88,6 +102,7 @@ target_link_libraries(GitDeskQt
     PRIVATE
         Qt6::Widgets
         Qt6::Network
+        Qt6::Svg
         Qt6Keychain::Qt6Keychain
 )
 
@@ -99,5 +114,14 @@ install(TARGETS GitDeskQt
 if(UNIX AND NOT APPLE)
     install(FILES packaging/linux/gitdesk-qt.desktop
         DESTINATION ${CMAKE_INSTALL_DATADIR}/applications
+    )
+    foreach(size 16 24 32 48 64 128 256 512)
+        install(FILES resources/icons/gitdesk-qt-${size}.png
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/${size}x${size}/apps
+            RENAME gitdesk-qt.png
+        )
+    endforeach()
+    install(FILES resources/icons/gitdesk-qt.svg
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps
     )
 endif()

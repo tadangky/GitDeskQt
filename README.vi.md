@@ -20,11 +20,11 @@ Cần Qt **≥ 6.4**, CMake, trình biên dịch C++17 và git.
 
 ```bash
 # Ubuntu 24.04+ / Debian 12+
-sudo apt install build-essential cmake ninja-build qt6-base-dev git qtkeychain-qt6-dev
+sudo apt install build-essential cmake ninja-build qt6-base-dev qt6-svg-dev git qtkeychain-qt6-dev
 # Fedora
-sudo dnf install gcc-c++ cmake ninja-build qt6-qtbase-devel git qtkeychain-qt6-devel
+sudo dnf install gcc-c++ cmake ninja-build qt6-qtbase-devel qt6-qtsvg-devel git qtkeychain-qt6-devel
 # Arch
-sudo pacman -S base-devel cmake ninja qt6-base git qtkeychain-qt6
+sudo pacman -S base-devel cmake ninja qt6-base qt6-svg git qtkeychain-qt6
 
 chmod +x build.sh
 ./build.sh
@@ -54,6 +54,15 @@ khi đó cần thêm `pkg-config` và libsecret (`libsecret-1-dev`). Trên Windo
   hoặc Ctrl+Shift+D. Chế độ Split ghép cặp dòng bị xóa với dòng được thêm và tô đậm phần thay đổi
   trong dòng. Khung diff có số dòng cũ/mới và tổng số dòng +/−.
 - Branch: chuyển, tạo, xóa, merge, checkout branch remote; stash / pop
+- **Xem file theo thư mục** (nút thư mục phía trên danh sách, hoặc View → Group files by folder): cây thư mục
+  thu gọn được như IDE, có checkbox cho từng thư mục
+- **Changelist** (như Android Studio): chia thay đổi thành nhiều danh sách có tên (chuột phải file → Move to
+  changelist → New changelist…), kéo file từ danh sách này sang danh sách khác, tick cả danh sách để chỉ commit
+  danh sách đó ("Commit only this changelist" còn điền sẵn tiêu đề commit). Thay đổi mới vào danh sách *active*.
+  Lưu trên máy theo từng repo, không ghi gì vào repo
+- **Xem ảnh**: file PNG, JPEG, GIF, BMP, ICO, WebP, TIFF và SVG hiển thị thành hình, bản trước và sau đặt cạnh nhau
+- **History**: message, tác giả, ngày, branch/tag, SHA (có nút Copy) và commit cha của commit đang chọn hiện trong
+  khung kéo giãn được phía trên phần thay đổi; các dòng tiêu đề của git (`diff --git`, `index`, `---`, `+++`) được ẩn
 - **Commit từng dòng**: bấm vào số dòng (hoặc dòng tiêu đề hunk) trong diff để bỏ dòng đó ra khỏi commit; file
   khi đó có checkbox "một phần". Dùng được ở cả chế độ unified và split, cho file bị sửa.
 - **Amend** commit cuối (ô tick phía trên nút Commit, hoặc History → chuột phải commit trên cùng) và **undo**

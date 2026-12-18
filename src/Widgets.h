@@ -4,7 +4,10 @@
 
 #include <QAbstractButton>
 #include <QFrame>
+#include <QListWidget>
 #include <QStyledItemDelegate>
+
+#include <functional>
 
 class QLineEdit;
 class QListWidget;
@@ -85,11 +88,48 @@ public:
 };
 
 // Changed-file rows: checkbox, dimmed directory + file name, status badge on the right.
+// File rows (status icon on the right, folder part muted) and, in the "group by folder" view,
+// collapsible folder rows. Rows are indented by DepthRole; a flat list leaves it unset.
 class ChangeDelegate : public QStyledItemDelegate
 {
 public:
-    enum Roles { StatusIconRole = Qt::UserRole + 5 };
+    enum Roles {
+        StatusIconRole = Qt::UserRole + 5,
+        FolderRole = Qt::UserRole + 20,    // folder rows: the folder path ("src/ui")
+        DepthRole = Qt::UserRole + 21,     // indentation level; unset = flat list
+        ParentRole = Qt::UserRole + 22,    // grouped rows: path of the folder row they sit under
+        CountRole = Qt::UserRole + 23,     // folder rows: number of files below
+        CollapsedRole = Qt::UserRole + 24, // folder rows: children hidden
+        KeyRole = Qt::UserRole + 25,       // group rows (folder or changelist): unique collapse key
+        ListRole = Qt::UserRole + 26,      // changelist the row belongs to (when changelists are shown)
+        ListHeaderRole = Qt::UserRole + 27, // changelist header rows: the list's name
+        ActiveRole = Qt::UserRole + 28,    // changelist header rows: the active list
+        PathRole = Qt::UserRole + 29,      // file rows of the changes list: the file path
+    };
+    static constexpr int kIndent = 16;
     using QStyledItemDelegate::QStyledItemDelegate;
     void paint(QPainter *p, const QStyleOptionViewItem &opt, const QModelIndex &idx) const override;
     QSize sizeHint(const QStyleOptionViewItem &opt, const QModelIndex &idx) const override;
+    bool editorEvent(QEvent *e, QAbstractItemModel *model, const QStyleOptionViewItem &opt, const QModelIndex &idx) override;
+
+    std::function<void(const QString &key)> onFolderToggled; // click on a group row (not its checkbox)
+};
+
+// The changes list: files can be dragged onto another changelist (any row of that list).
+class ChangesListWidget : public QListWidget
+{
+    Q_OBJECT
+public:
+    explicit ChangesListWidget(QWidget *parent = nullptr);
+
+signals:
+    void filesDropped(const QStringList &paths, const QString &list);
+
+protected:
+    void dragEnterEvent(QDragEnterEvent *e) override;
+    void dragMoveEvent(QDragMoveEvent *e) override;
+    void dropEvent(QDropEvent *e) override;
+
+private:
+    QString targetList(const QPoint &pos) const;
 };

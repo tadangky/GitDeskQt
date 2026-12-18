@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ImageDiffView.h"
+
 #include <QAbstractScrollArea>
 #include <QColor>
 #include <QPlainTextEdit>
@@ -13,6 +15,9 @@ class QStackedWidget;
 class QToolButton;
 
 // Background colours shared by both diff renderers, chosen from the current palette.
+// How a diff line is shown: as-is, hidden (git's file header noise), or as a file title.
+enum class DiffLineRole : quint8 { Normal, Hidden, FileTitle };
+
 struct DiffColors
 {
     QColor added, removed, hunk, meta;          // row backgrounds
@@ -30,7 +35,7 @@ class UnifiedDiffView : public QPlainTextEdit
 public:
     explicit UnifiedDiffView(QWidget *parent = nullptr);
 
-    void setDiff(const QString &text, bool keepScroll);
+    void setDiff(const QStringList &lines, const QVector<DiffLineRole> &roles, bool keepScroll);
     void clearDiff();
 
     int gutterWidth() const;
@@ -49,7 +54,7 @@ protected:
     void resizeEvent(QResizeEvent *e) override;
 
 private:
-    void classifyLines();
+    void classifyLines(const QVector<DiffLineRole> &roles);
     void layoutChildren();
 
     QWidget *m_gutter = nullptr;
@@ -67,7 +72,7 @@ class SplitDiffView : public QAbstractScrollArea
 public:
     explicit SplitDiffView(QWidget *parent = nullptr);
 
-    void setDiff(const QString &text, bool keepScroll);
+    void setDiff(const QStringList &lines, const QVector<DiffLineRole> &roles, bool keepScroll);
     void clearDiff();
     void copySelection() const;
 
@@ -103,7 +108,7 @@ private:
         bool span = false;   // header/hunk/meta row drawn across both halves (text in l)
     };
 
-    void build(const QString &text);
+    void build(const QStringList &lines, const QVector<DiffLineRole> &roles);
     void updateScrollBars();
     int rowHeight() const;
     int numberWidth() const;
@@ -130,6 +135,8 @@ public:
 
     void setDiff(QString text, bool keepScroll = false);
     void setMessage(const QString &message);
+    // Image files: before/after previews instead of text. A missing version is left default.
+    void setImages(const ImageVersion &before, const ImageVersion &after);
 
     bool isSplit() const { return m_split; }
     void setSplit(bool split);
@@ -161,6 +168,7 @@ private:
     UnifiedDiffView *m_unified = nullptr;
     SplitDiffView *m_splitView = nullptr;
     QLabel *m_message = nullptr;
+    ImageDiffView *m_image = nullptr;
     QString m_text;
     bool m_hasDiff = false;
     bool m_split = false;

@@ -6,6 +6,8 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMimeData>
+#include <QMouseEvent>
 #include <QListWidget>
 #include <QPainter>
 #include <QPushButton>
@@ -330,22 +332,115 @@ QSize ChangeDelegate::sizeHint(const QStyleOptionViewItem &opt, const QModelInde
     return s;
 }
 
+namespace {
+
+int indentOf(const QModelIndex &idx)
+{
+    const QVariant d = idx.data(ChangeDelegate::DepthRole);
+    return d.isValid() ? d.toInt() * ChangeDelegate::kIndent + 14 : 0; // +14: room for the folder arrows
+}
+
+} // namespace
+
+bool ChangeDelegate::editorEvent(QEvent *e, QAbstractItemModel *model, const QStyleOptionViewItem &opt, const QModelIndex &idx)
+{
+    QStyleOptionViewItem o(opt);
+    o.rect.setLeft(o.rect.left() + indentOf(idx)); // checkbox hit area follows the indentation
+    const QString folder = idx.data(KeyRole).toString();
+    if (!folder.isEmpty() && (e->type() == QEvent::MouseButtonRelease || e->type() == QEvent::MouseButtonDblClick)) {
+        auto *me = static_cast<QMouseEvent *>(e);
+        QStyleOptionViewItem co(o);
+        initStyleOption(&co, idx);
+        const QWidget *w = opt.widget;
+        QStyle *style = w ? w->style() : QApplication::style();
+        const QRect check = (idx.flags() & Qt::ItemIsUserCheckable)
+                                ? style->subElementRect(QStyle::SE_ItemViewItemCheckIndicator, &co, w)
+                                : QRect();
+        if (me->button() == Qt::LeftButton && !check.contains(me->position().toPoint())) {
+            if (e->type() == QEvent::MouseButtonRelease && onFolderToggled)
+                onFolderToggled(folder);
+            return true;
+        }
+    }
+    return QStyledItemDelegate::editorEvent(e, model, o, idx);
+}
+
 void ChangeDelegate::paint(QPainter *p, const QStyleOptionViewItem &opt, const QModelIndex &idx) const
 {
     const ThemeColors &c = Theme::colors();
+    const QWidget *w = opt.widget;
+    QStyle *style = w ? w->style() : QApplication::style();
+    const int indent = indentOf(idx);
+    if (indent > 0) {
+        // Full-width background first, then the indented row on top of it.
+        QStyleOptionViewItem bg(opt);
+        initStyleOption(&bg, idx);
+        style->drawPrimitive(QStyle::PE_PanelItemViewItem, &bg, p, w);
+    }
     QStyleOptionViewItem o(opt);
     initStyleOption(&o, idx);
+    o.rect.setLeft(o.rect.left() + indent);
     const QIcon statusIcon = o.icon;
     const QString text = o.text;
     o.text.clear();
     o.icon = QIcon();
     o.features &= ~QStyleOptionViewItem::HasDecoration;
+    const bool checkable = o.features & QStyleOptionViewItem::HasCheckIndicator;
 
-    const QWidget *w = opt.widget;
-    QStyle *style = w ? w->style() : QApplication::style();
     style->drawControl(QStyle::CE_ItemViewItem, &o, p, w); // background + checkbox
 
-    const QRect check = style->subElementRect(QStyle::SE_ItemViewItemCheckIndicator, &o, w);
+    const QString listHeader = idx.data(ListHeaderRole).toString();
+    const QString folder = idx.data(KeyRole).toString();
+    if (!folder.isEmpty()) {
+        // Folder row: arrow, folder icon, name, file count. Changelist row: arrow, bold name, count.
+        const bool collapsed = idx.data(CollapsedRole).toBool();
+        p->save();
+        p->setRenderHint(QPainter::Antialiasing);
+        const QPointF a(o.rect.left() - 8, o.rect.center().y() + 0.5);
+        QPolygonF tri;
+        if (collapsed)
+            tri << a + QPointF(-2.5, -4.5) << a + QPointF(2.5, 0) << a + QPointF(-2.5, 4.5);
+        else
+            tri << a + QPointF(-4.5, -2.5) << a + QPointF(4.5, -2.5) << a + QPointF(0, 2.5);
+        p->setPen(Qt::NoPen);
+        p->setBrush(c.muted);
+        p->drawPolygon(tri);
+        const QRect check = checkable ? style->subElementRect(QStyle::SE_ItemViewItemCheckIndicator, &o, w)
+                                      : QRect(o.rect.left(), o.rect.top(), 0, o.rect.height());
+        QRect iconRect(check.right() + (checkable ? 8 : 4), o.rect.center().y() - 8, 16, 16);
+        if (listHeader.isEmpty())
+            Icons::get(Icons::Folder, c.warning.isValid() ? c.warning : c.muted).paint(p, iconRect);
+        else
+            iconRect.setWidth(0);
+        QFont nameFont = o.font;
+        if (!listHeader.isEmpty())
+            nameFont.setBold(true);
+        const QFontMetrics fm(o.font);
+        const QString count = QString::number(idx.data(CountRole).toInt());
+        const int countW = fm.horizontalAdvance(count);
+        const QRect countRect(o.rect.right() - countW - 12, o.rect.top(), countW + 2, o.rect.height());
+        const QRect nameRect(iconRect.right() + 6, o.rect.top(), countRect.left() - iconRect.right() - 14, o.rect.height());
+        p->setFont(nameFont);
+        p->setPen(c.text);
+        const QFontMetrics nfm(nameFont);
+        const QString shown = nfm.elidedText(text, Qt::ElideMiddle, nameRect.width());
+        p->drawText(nameRect, Qt::AlignLeft | Qt::AlignVCenter, shown);
+        if (!listHeader.isEmpty() && idx.data(ActiveRole).toBool()) {
+            const int x = nameRect.left() + nfm.horizontalAdvance(shown) + 8;
+            p->setFont(o.font);
+            p->setPen(c.accent);
+            p->drawText(QRect(x, o.rect.top(), qMax(0, countRect.left() - x), o.rect.height()), Qt::AlignLeft | Qt::AlignVCenter,
+                        QCoreApplication::translate("ChangeDelegate", "active"));
+        }
+        p->setFont(o.font);
+        p->setPen(c.muted);
+        p->drawText(countRect, Qt::AlignRight | Qt::AlignVCenter, count);
+        p->restore();
+        return;
+    }
+
+    const QRect check = checkable ? style->subElementRect(QStyle::SE_ItemViewItemCheckIndicator, &o, w)
+                                  : QRect(o.rect.left(), o.rect.top(), 0, o.rect.height());
     const int iconSize = 16;
     const QRect iconRect(o.rect.right() - iconSize - 10, o.rect.center().y() - iconSize / 2, iconSize, iconSize);
     statusIcon.paint(p, iconRect);
@@ -355,7 +450,10 @@ void ChangeDelegate::paint(QPainter *p, const QStyleOptionViewItem &opt, const Q
     p->setFont(o.font);
     const QFontMetrics fm(o.font);
     QString dir, name = text;
-    if (!text.contains(QChar(0x2192))) {
+    const bool grouped = idx.data(DepthRole).isValid(); // the folder row above already names the folder
+    if (grouped && !text.contains(QChar(0x2192))) {
+        name = text.mid(text.lastIndexOf(QLatin1Char('/')) + 1);
+    } else if (!text.contains(QChar(0x2192))) {
         const int slash = text.lastIndexOf(QLatin1Char('/'));
         if (slash >= 0) {
             dir = text.left(slash + 1);
@@ -375,4 +473,64 @@ void ChangeDelegate::paint(QPainter *p, const QStyleOptionViewItem &opt, const Q
         p->drawText(QRect(textRect.left() + dW, textRect.top(), nameW + 2, textRect.height()), Qt::AlignLeft | Qt::AlignVCenter, name);
     }
     p->restore();
+}
+
+ChangesListWidget::ChangesListWidget(QWidget *parent)
+    : QListWidget(parent)
+{
+    setDragEnabled(true);
+    setAcceptDrops(true);
+    setDragDropMode(QAbstractItemView::DragDrop);
+    setDefaultDropAction(Qt::CopyAction); // the list is rebuilt after a drop; never let Qt remove rows
+    setDropIndicatorShown(false);
+}
+
+QString ChangesListWidget::targetList(const QPoint &pos) const
+{
+    const QListWidgetItem *it = itemAt(pos);
+    return it ? it->data(ChangeDelegate::ListRole).toString() : QString();
+}
+
+void ChangesListWidget::dragEnterEvent(QDragEnterEvent *e)
+{
+    if (e->source() == this) {
+        e->setDropAction(Qt::CopyAction);
+        e->accept();
+    } else {
+        e->ignore();
+    }
+}
+
+void ChangesListWidget::dragMoveEvent(QDragMoveEvent *e)
+{
+    const QString list = e->source() == this ? targetList(e->position().toPoint()) : QString();
+    if (list.isEmpty()) {
+        e->ignore();
+        return;
+    }
+    // Highlight the target list's header while hovering over any of its rows.
+    for (int i = 0; i < count(); ++i) {
+        QListWidgetItem *it = item(i);
+        if (!it->data(ChangeDelegate::ListHeaderRole).toString().isEmpty())
+            it->setData(Qt::BackgroundRole, it->data(ChangeDelegate::ListHeaderRole).toString() == list
+                                                ? QVariant(palette().color(QPalette::Highlight))
+                                                : QVariant());
+    }
+    e->setDropAction(Qt::CopyAction);
+    e->accept();
+}
+
+void ChangesListWidget::dropEvent(QDropEvent *e)
+{
+    for (int i = 0; i < count(); ++i)
+        item(i)->setData(Qt::BackgroundRole, QVariant());
+    const QString list = e->source() == this ? targetList(e->position().toPoint()) : QString();
+    QStringList paths;
+    for (QListWidgetItem *it : selectedItems())
+        if (const QString p = it->data(ChangeDelegate::PathRole).toString(); !p.isEmpty())
+            paths << p;
+    e->setDropAction(Qt::CopyAction);
+    e->accept();
+    if (!list.isEmpty() && !paths.isEmpty())
+        emit filesDropped(paths, list); // receivers rebuild the list later, not inside the drag
 }

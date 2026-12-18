@@ -2,6 +2,7 @@
 
 #include "CloneDialog.h"
 #include "CommitHeader.h"
+#include "ImageDiffView.h"
 #include "DiffView.h"
 #include "GitConfigDialog.h"
 #include "Hosting.h"
@@ -13,6 +14,7 @@
 #include <QAction>
 #include <QActionGroup>
 #include <QApplication>
+#include <QCryptographicHash>
 #include <QCheckBox>
 #include <QClipboard>
 #include <QCloseEvent>
@@ -35,6 +37,7 @@
 #include <QPushButton>
 #include <QSettings>
 #include <QShortcut>
+#include <QScrollArea>
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStandardPaths>
@@ -59,6 +62,128 @@ namespace {
 
 constexpr int kRoleIndex = Qt::UserRole; // change index / commit sha / file path
 constexpr int kRoleOrig = Qt::UserRole + 1;
+constexpr int kRoleFolder = ChangeDelegate::FolderRole;
+constexpr int kRoleDepth = ChangeDelegate::DepthRole;
+constexpr int kRoleParent = ChangeDelegate::ParentRole;
+
+// Fills a file list either flat, or grouped by folder like an IDE project tree: folders first, then
+// files, and chains of folders that hold only one sub-folder shown as one row ("src/main/java").
+// makeItem(i) creates the row for paths[i]. Group rows are not selectable; each carries a collapse key
+// (kRoleKey), and every row the key of the group it sits under (kRoleParent). `scope` is the
+// changelist the rows belong to (empty when changelists are not shown).
+void fillFileList(QListWidget *list, const QStringList &paths, bool grouped, const QSet<QString> &collapsed,
+                  bool checkableFolders, const std::function<QListWidgetItem *(int)> &makeItem,
+                  const QString &scope = QString(), int baseDepth = -1, bool hiddenBase = false)
+{
+    const QString scopeKey = scope.isEmpty() ? QString() : QStringLiteral("\x01%1\x01").arg(scope);
+    auto tag = [&](QListWidgetItem *item) {
+        if (!scope.isEmpty())
+            item->setData(ChangeDelegate::ListRole, scope);
+    };
+    if (!grouped) {
+        for (int i = 0; i < paths.size(); ++i) {
+            QListWidgetItem *item = makeItem(i);
+            tag(item);
+            if (baseDepth >= 0) {
+                item->setData(kRoleDepth, baseDepth + 1);
+                item->setData(kRoleParent, scopeKey);
+            }
+            list->addItem(item);
+            item->setHidden(hiddenBase);
+        }
+        return;
+    }
+    struct Node
+    {
+        QMap<QString, Node> dirs;
+        QVector<int> files;
+        int total = 0;
+    };
+    Node root;
+    for (int i = 0; i < paths.size(); ++i) {
+        QStringList parts = paths[i].split(QLatin1Char('/'), Qt::SkipEmptyParts);
+        if (!parts.isEmpty())
+            parts.removeLast();
+        Node *n = &root;
+        ++n->total;
+        for (const QString &part : std::as_const(parts)) {
+            n = &n->dirs[part];
+            ++n->total;
+        }
+        n->files.append(i);
+    }
+    std::function<void(Node &)> sortFiles = [&](Node &n) {
+        std::sort(n.files.begin(), n.files.end(),
+                  [&](int a, int b) { return paths[a].compare(paths[b], Qt::CaseInsensitive) < 0; });
+        for (Node &d : n.dirs)
+            sortFiles(d);
+    };
+    sortFiles(root);
+    std::function<void(const Node &, const QString &, int, bool)> emitNode = [&](const Node &node, const QString &prefix,
+                                                                                    int depth, bool hidden) {
+        const QString parentKey = prefix.isEmpty() ? scopeKey : scopeKey + prefix;
+        for (auto it = node.dirs.cbegin(); it != node.dirs.cend(); ++it) {
+            QString name = it.key();
+            const Node *child = &it.value();
+            while (child->files.isEmpty() && child->dirs.size() == 1) { // compact single-child chains
+                name += QLatin1Char('/') + child->dirs.firstKey();
+                child = &child->dirs.first();
+            }
+            const QString path = prefix.isEmpty() ? name : prefix + QLatin1Char('/') + name;
+            const QString key = scopeKey + path;
+            const bool isCollapsed = collapsed.contains(key);
+            auto *row = new QListWidgetItem(name);
+            row->setData(kRoleIndex, -1);
+            row->setData(kRoleFolder, path);
+            row->setData(ChangeDelegate::KeyRole, key);
+            row->setData(kRoleDepth, depth);
+            row->setData(kRoleParent, parentKey);
+            row->setData(ChangeDelegate::CountRole, child->total);
+            row->setData(ChangeDelegate::CollapsedRole, isCollapsed);
+            row->setToolTip(path + QLatin1Char('/'));
+            row->setFlags(Qt::ItemIsEnabled | (checkableFolders ? Qt::ItemIsUserCheckable : Qt::NoItemFlags));
+            if (checkableFolders)
+                row->setCheckState(Qt::Checked);
+            tag(row);
+            list->addItem(row);
+            row->setHidden(hidden);
+            emitNode(*child, path, depth + 1, hidden || isCollapsed);
+        }
+        for (int i : node.files) {
+            QListWidgetItem *item = makeItem(i);
+            item->setData(kRoleDepth, depth);
+            item->setData(kRoleParent, parentKey);
+            tag(item);
+            list->addItem(item);
+            item->setHidden(hidden);
+        }
+    };
+    emitNode(root, QString(), baseDepth + 1, hiddenBase);
+}
+
+// Hides the rows below collapsed groups and updates the arrows, without rebuilding the list.
+void applyCollapsed(QListWidget *list, const QSet<QString> &collapsed)
+{
+    auto under = [&](const QString &parent) {
+        for (const QString &f : collapsed) {
+            if (parent == f || parent.startsWith(f + QLatin1Char('/')))
+                return true;
+            if (f.endsWith(QChar(1)) && parent.startsWith(f)) // a collapsed changelist hides all of it
+                return true;
+        }
+        return false;
+    };
+    for (int i = 0; i < list->count(); ++i) {
+        QListWidgetItem *it = list->item(i);
+        if (!it->data(kRoleDepth).isValid())
+            continue;
+        if (it->data(ChangeDelegate::ListHeaderRole).toString().isEmpty())
+            it->setHidden(under(it->data(kRoleParent).toString()));
+        const QString key = it->data(ChangeDelegate::KeyRole).toString();
+        if (!key.isEmpty())
+            it->setData(ChangeDelegate::CollapsedRole, collapsed.contains(key));
+    }
+}
 constexpr qint64 kMaxUntrackedPreview = 2 * 1024 * 1024;
 
 QString displayPath(const FileChange &c)
@@ -249,6 +374,10 @@ void MainWindow::setupActions()
         m_diff->setSplit(m_actSplitDiff->isChecked());
     });
     m_actSplitDiff->setCheckable(true);
+    m_actGroupFolders = make(tr("Group files by folder"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_F), [this] {
+        setGroupByFolder(m_actGroupFolders->isChecked());
+    });
+    m_actGroupFolders->setCheckable(true);
 
     switch (Theme::mode()) {
     case Theme::Mode::System: m_actThemeSystem->setChecked(true); break;
@@ -281,8 +410,16 @@ void MainWindow::setupMenus()
     theme->addAction(m_actThemeLight);
     theme->addAction(m_actThemeDark);
     view->addAction(m_actSplitDiff);
+    view->addAction(m_actGroupFolders);
 
     auto *repo = menuBar()->addMenu(tr("&Repository"));
+    repo->addAction(tr("New changelist…"), this, [this] {
+        QStringList paths;
+        for (QListWidgetItem *it : m_changesList->selectedItems())
+            if (const QString p = it->data(ChangeDelegate::PathRole).toString(); !p.isEmpty())
+                paths << p;
+        newChangelist(paths);
+    });
     repo->addAction(m_actRefresh);
     repo->addAction(m_actRepoConfig);
     repo->addAction(m_actOpenRemote);
@@ -435,6 +572,14 @@ void MainWindow::setupUi()
     m_selectAll = new QCheckBox(tr("0 changed files"));
     m_selectAll->setTristate(true);
     hdr->addWidget(m_selectAll);
+    hdr->addStretch(1);
+    m_groupButton = new QToolButton;
+    m_groupButton->setObjectName(QStringLiteral("flatTool"));
+    m_groupButton->setDefaultAction(m_actGroupFolders);
+    m_groupButton->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    m_groupButton->setCursor(Qt::PointingHandCursor);
+    m_groupButton->setToolTip(tr("Group files by folder (Ctrl+Shift+F)"));
+    hdr->addWidget(m_groupButton);
     cv->addWidget(hdrWidget);
 
     // Shown while a merge / rebase / cherry-pick / revert is in progress.
@@ -464,8 +609,18 @@ void MainWindow::setupUi()
     connect(m_opSkip, &QPushButton::clicked, this, &MainWindow::skipOperation);
     connect(m_opAbort, &QPushButton::clicked, this, &MainWindow::abortOperation);
 
-    m_changesList = new QListWidget;
-    m_changesList->setItemDelegate(new ChangeDelegate(m_changesList));
+    auto *changesList = new ChangesListWidget;
+    m_changesList = changesList;
+    connect(changesList, &ChangesListWidget::filesDropped, this, [this](const QStringList &paths, const QString &list) {
+        QTimer::singleShot(0, this, [this, paths, list] { moveToChangelist(paths, list); }); // after the drag ends
+    });
+    auto *changeDelegate = new ChangeDelegate(m_changesList);
+    changeDelegate->onFolderToggled = [this](const QString &folder) {
+        if (!m_collapsedChanges.remove(folder))
+            m_collapsedChanges.insert(folder);
+        applyCollapsed(m_changesList, m_collapsedChanges);
+    };
+    m_changesList->setItemDelegate(changeDelegate);
     m_changesList->setUniformItemSizes(true);
     m_changesList->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_changesList->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -524,6 +679,14 @@ void MainWindow::setupUi()
     m_historyList->setContextMenuPolicy(Qt::CustomContextMenu);
     m_historyList->setMouseTracking(true);
     m_commitFiles = new QListWidget;
+    auto *commitDelegate = new ChangeDelegate(m_commitFiles);
+    commitDelegate->onFolderToggled = [this](const QString &folder) {
+        if (!m_collapsedCommit.remove(folder))
+            m_collapsedCommit.insert(folder);
+        applyCollapsed(m_commitFiles, m_collapsedCommit);
+    };
+    m_commitFiles->setItemDelegate(commitDelegate);
+    m_commitFiles->setMouseTracking(true);
     m_commitFiles->setUniformItemSizes(true);
     m_commitFiles->setTextElideMode(Qt::ElideMiddle);
     m_commitFiles->setIconSize(QSize(16, 16));
@@ -542,7 +705,7 @@ void MainWindow::setupUi()
     m_tabs->addTab(changesPage, tr("Changes"));
     m_tabs->addTab(m_historySplitter, tr("History"));
     connect(m_tabs, &QTabWidget::currentChanged, this, [this](int i) {
-        m_commitHeader->setVisible(i == 1 && !m_selectedCommit.isEmpty() && !m_historyList->selectedItems().isEmpty());
+        m_commitHeaderScroll->setVisible(i == 1 && !m_selectedCommit.isEmpty() && !m_historyList->selectedItems().isEmpty());
         if (i == 0)
             showChangeDiff(currentChangeIndex(), false);
         else
@@ -552,6 +715,8 @@ void MainWindow::setupUi()
     // ── diff ──
     m_diff = new DiffView;
     m_diff->setSplit(QSettings().value(QStringLiteral("splitDiff"), false).toBool());
+    m_groupByFolder = QSettings().value(QStringLiteral("groupByFolder"), true).toBool();
+    m_actGroupFolders->setChecked(m_groupByFolder);
     connect(m_diff, &DiffView::excludedLinesChanged, this, &MainWindow::onExcludedLinesChanged);
     connect(m_diff, &DiffView::splitChanged, this, [this](bool split) {
         QSettings().setValue(QStringLiteral("splitDiff"), split);
@@ -562,13 +727,21 @@ void MainWindow::setupUi()
     m_mainSplitter = new QSplitter(Qt::Horizontal);
     m_mainSplitter->setChildrenCollapsible(false);
     m_mainSplitter->addWidget(m_tabs);
-    // Right side: commit summary (History tab only) above the diff.
-    auto *rightPane = new QWidget;
-    auto *rv = new QVBoxLayout(rightPane);
-    rv->setContentsMargins(0, 0, 0, 0);
-    rv->setSpacing(0);
+    // Right side: commit summary (History tab only) above the diff, with a draggable divider.
+    auto *rightPane = new QSplitter(Qt::Vertical);
+    rightPane->setObjectName(QStringLiteral("commitSplitter"));
+    rightPane->setChildrenCollapsible(false);
+    rightPane->setHandleWidth(5);
+    m_commitSplitter = rightPane;
     m_commitHeader = new CommitHeader;
-    m_commitHeader->hide();
+    m_commitHeaderScroll = new QScrollArea;
+    m_commitHeaderScroll->setObjectName(QStringLiteral("commitHeaderScroll"));
+    m_commitHeaderScroll->setFrameShape(QFrame::NoFrame);
+    m_commitHeaderScroll->setWidgetResizable(true);
+    m_commitHeaderScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_commitHeaderScroll->setMinimumHeight(60);
+    m_commitHeaderScroll->setWidget(m_commitHeader);
+    m_commitHeaderScroll->hide();
     connect(m_commitHeader, &CommitHeader::parentClicked, this, [this](const QString &sha) {
         for (int i = 0; i < m_historyList->count(); ++i)
             if (m_historyList->item(i)->data(kRoleIndex).toString() == sha) {
@@ -578,8 +751,11 @@ void MainWindow::setupUi()
             }
         m_statusLabel->setText(tr("%1 is older than the commits listed").arg(sha.left(8)));
     });
-    rv->addWidget(m_commitHeader);
-    rv->addWidget(m_diff, 1);
+    rightPane->addWidget(m_commitHeaderScroll);
+    rightPane->addWidget(m_diff);
+    rightPane->setStretchFactor(0, 0);
+    rightPane->setStretchFactor(1, 1);
+    rightPane->setSizes({190, 600});
     m_mainSplitter->addWidget(rightPane);
     m_mainSplitter->setStretchFactor(0, 0);
     m_mainSplitter->setStretchFactor(1, 1);
@@ -662,8 +838,12 @@ void MainWindow::updateThemedIcons()
         if (idx >= 0 && idx < m_changes.size())
             it->setIcon(statusIcon(m_changes[idx]));
     }
+    m_groupButton->setIcon(Icons::get(Icons::Folder, c.muted));
+    m_actGroupFolders->setIcon(Icons::get(Icons::Folder, c.muted));
     for (int i = 0; i < m_commitFiles->count(); ++i) {
         QListWidgetItem *it = m_commitFiles->item(i);
+        if (!it->data(kRoleFolder).toString().isEmpty())
+            continue;
         FileChange fc;
         fc.x = it->data(Qt::UserRole + 2).toChar().toLatin1();
         it->setIcon(statusIcon(fc));
@@ -694,6 +874,7 @@ void MainWindow::loadSettings()
     m_mainSplitter->restoreState(s.value(QStringLiteral("mainSplitter")).toByteArray());
     m_historySplitter->restoreState(s.value(QStringLiteral("historySplitter")).toByteArray());
     m_tabs->setCurrentIndex(qBound(0, s.value(QStringLiteral("tab"), 0).toInt(), 1));
+    m_commitSplitter->restoreState(s.value(QStringLiteral("commitSplitter")).toByteArray());
     m_repos = s.value(QStringLiteral("repositories")).toStringList();
     const QString last = s.value(QStringLiteral("lastRepository")).toString();
     if (!last.isEmpty() && m_repos.contains(last) && QDir(last).exists()) {
@@ -715,6 +896,7 @@ void MainWindow::saveSettings()
     s.setValue(QStringLiteral("historySplitter"), m_historySplitter->saveState());
     s.setValue(QStringLiteral("repositories"), m_repos);
     s.setValue(QStringLiteral("tab"), m_tabs->currentIndex());
+    s.setValue(QStringLiteral("commitSplitter"), m_commitSplitter->saveState());
     s.setValue(QStringLiteral("lastRepository"), m_repo);
 }
 
@@ -842,6 +1024,9 @@ void MainWindow::openRepository(const QString &path)
     m_repo = path;
     m_gitDir.clear();
     m_excluded.clear();
+    m_partial.clear();
+    m_collapsedChanges.clear();
+    loadChangelists();
     m_changes.clear();
     m_lastStatusRaw.clear();
     m_commits.clear();
@@ -855,7 +1040,7 @@ void MainWindow::openRepository(const QString &path)
     m_changesList->clear();
     m_historyList->clear();
     m_commitFiles->clear();
-    m_commitHeader->hide();
+    m_commitHeaderScroll->hide();
     m_branchButton->setTitle(QStringLiteral("—"));
     m_tabs->setTabText(0, tr("Changes"));
     updateRepoButton();
@@ -949,7 +1134,10 @@ void MainWindow::refresh()
 
 void MainWindow::applyStatus(const QByteArray &raw)
 {
-    if (raw == m_lastStatusRaw && m_changesList->count() == m_changes.size()) {
+    int fileRows = 0;
+    for (int i = 0; i < m_changesList->count(); ++i)
+        fileRows += m_changesList->item(i)->data(kRoleIndex).toInt() >= 0 ? 1 : 0;
+    if (raw == m_lastStatusRaw && fileRows == m_changes.size()) {
         showChangeDiff(currentChangeIndex(), true); // file content may have changed
         return;
     }
@@ -962,32 +1150,29 @@ void MainWindow::applyStatus(const QByteArray &raw)
     m_changes = GitParse::status(raw);
 
     QSet<QString> present;
-    {
-        QSignalBlocker block(m_changesList);
-        m_changesList->clear();
-        QListWidgetItem *toSelect = nullptr;
-        for (int i = 0; i < m_changes.size(); ++i) {
-            const FileChange &c = m_changes[i];
-            present.insert(c.path);
-            auto *item = new QListWidgetItem(statusIcon(c), displayPath(c));
-            item->setData(kRoleIndex, i);
-            item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
-            item->setCheckState(m_excluded.contains(c.path) ? Qt::Unchecked
-                                : m_partial.contains(c.path) ? Qt::PartiallyChecked
-                                                             : Qt::Checked);
-            item->setToolTip(QStringLiteral("%1%2  %3").arg(QLatin1Char(c.x), QLatin1Char(c.y), displayPath(c)));
-            m_changesList->addItem(item);
-            if (c.path == selected)
-                toSelect = item;
-        }
-        if (!toSelect && selected.isEmpty() && m_changesList->count() > 0)
-            toSelect = m_changesList->item(0); // show a diff right away
-        if (toSelect)
-            m_changesList->setCurrentItem(toSelect);
-    }
+    for (const FileChange &c : std::as_const(m_changes))
+        present.insert(c.path);
     m_excluded.intersect(present);
     for (auto it = m_partial.begin(); it != m_partial.end();)
         it = present.contains(it.key()) ? std::next(it) : m_partial.erase(it);
+    // Changelists: new changes join the active list; committed or reverted files leave theirs.
+    bool listsChanged = false;
+    for (auto it = m_fileList.begin(); it != m_fileList.end();) {
+        if (!present.contains(it.key()) || !m_changelists.contains(it.value())) {
+            it = m_fileList.erase(it);
+            listsChanged = true;
+        } else {
+            ++it;
+        }
+    }
+    for (const FileChange &c : std::as_const(m_changes))
+        if (!m_fileList.contains(c.path) && m_changelists.size() > 1) {
+            m_fileList.insert(c.path, m_activeList);
+            listsChanged = true;
+        }
+    if (listsChanged)
+        saveChangelists();
+    populateChanges(selected);
 
     m_tabs->setTabText(0, m_changes.isEmpty() ? tr("Changes") : tr("Changes (%1)").arg(m_changes.size()));
     updateSelectAll();
@@ -995,6 +1180,304 @@ void MainWindow::applyStatus(const QByteArray &raw)
     updateOperationBanner();
     if (m_tabs->currentIndex() == 0)
         showChangeDiff(currentChangeIndex(), true);
+}
+
+void MainWindow::populateChanges(const QString &selected)
+{
+    QSignalBlocker block(m_changesList);
+    m_changesList->clear();
+    QListWidgetItem *toSelect = nullptr;
+    auto makeFor = [&](const QVector<int> &indexes) {
+        return [&, indexes](int k) {
+            const FileChange &c = m_changes[indexes[k]];
+            auto *item = new QListWidgetItem(statusIcon(c), displayPath(c));
+            item->setData(kRoleIndex, indexes[k]);
+            item->setData(ChangeDelegate::PathRole, c.path);
+            item->setFlags(item->flags() | Qt::ItemIsUserCheckable | Qt::ItemIsDragEnabled);
+            item->setToolTip(QStringLiteral("%1%2  %3").arg(QLatin1Char(c.x), QLatin1Char(c.y), displayPath(c)));
+            if (c.path == selected)
+                toSelect = item;
+            return item;
+        };
+    };
+    if (m_changelists.size() <= 1) {
+        QStringList paths;
+        QVector<int> all;
+        for (int i = 0; i < m_changes.size(); ++i) {
+            paths << m_changes[i].path;
+            all << i;
+        }
+        fillFileList(m_changesList, paths, m_groupByFolder, m_collapsedChanges, true, makeFor(all));
+    } else {
+        for (const QString &list : std::as_const(m_changelists)) {
+            QStringList paths;
+            QVector<int> indexes;
+            for (int i = 0; i < m_changes.size(); ++i)
+                if (listOf(m_changes[i].path) == list) {
+                    paths << m_changes[i].path;
+                    indexes << i;
+                }
+            const QString key = QStringLiteral("\x01%1\x01").arg(list);
+            const bool collapsed = m_collapsedChanges.contains(key);
+            auto *header = new QListWidgetItem(list);
+            header->setData(kRoleIndex, -1);
+            header->setData(ChangeDelegate::KeyRole, key);
+            header->setData(ChangeDelegate::ListHeaderRole, list);
+            header->setData(ChangeDelegate::ListRole, list);
+            header->setData(ChangeDelegate::ActiveRole, list == m_activeList);
+            header->setData(ChangeDelegate::CountRole, int(paths.size()));
+            header->setData(ChangeDelegate::CollapsedRole, collapsed);
+            header->setData(kRoleDepth, 0);
+            header->setData(kRoleParent, QString());
+            header->setToolTip(tr("Changelist \"%1\": drop files here to move them. Right-click for options.").arg(list));
+            header->setFlags(Qt::ItemIsEnabled | Qt::ItemIsUserCheckable);
+            header->setCheckState(Qt::Checked);
+            m_changesList->addItem(header);
+            fillFileList(m_changesList, paths, m_groupByFolder, m_collapsedChanges, true, makeFor(indexes), list, 0, collapsed);
+        }
+    }
+    if (!toSelect && selected.isEmpty()) {
+        for (int i = 0; i < m_changesList->count() && !toSelect; ++i) // show a diff right away
+            if (m_changesList->item(i)->data(kRoleIndex).toInt() >= 0 && !m_changesList->item(i)->isHidden())
+                toSelect = m_changesList->item(i);
+    }
+    if (toSelect)
+        m_changesList->setCurrentItem(toSelect);
+    block.unblock();
+    syncCheckStates();
+}
+
+// Sets every row's checkbox from m_excluded / m_partial; a folder or changelist row is checked,
+// unchecked or partial from the files below it.
+void MainWindow::syncCheckStates()
+{
+    QSignalBlocker block(m_changesList);
+    const bool lists = m_changelists.size() > 1;
+    QHash<QString, QPair<int, int>> groupCounts; // group key -> (fully checked, total)
+    QSet<QString> partialGroups;
+    for (const FileChange &c : std::as_const(m_changes)) {
+        const bool out = m_excluded.contains(c.path);
+        const bool part = !out && m_partial.contains(c.path);
+        const QString scope = lists ? QStringLiteral("\x01%1\x01").arg(listOf(c.path)) : QString();
+        auto count = [&](const QString &key) {
+            auto &cnt = groupCounts[key];
+            cnt.second++;
+            if (!out && !part)
+                cnt.first++;
+            if (part)
+                partialGroups.insert(key);
+        };
+        if (lists)
+            count(scope);
+        QString dir = c.path;
+        for (qsizetype s = dir.lastIndexOf(QLatin1Char('/')); s > 0; s = dir.lastIndexOf(QLatin1Char('/'))) {
+            dir.truncate(s);
+            count(scope + dir);
+        }
+    }
+    for (int i = 0; i < m_changesList->count(); ++i) {
+        QListWidgetItem *it = m_changesList->item(i);
+        const QString key = it->data(ChangeDelegate::KeyRole).toString();
+        if (!key.isEmpty()) {
+            const auto cnt = groupCounts.value(key);
+            const bool part = partialGroups.contains(key);
+            it->setCheckState(cnt.second > 0 && cnt.first == cnt.second && !part ? Qt::Checked
+                              : cnt.first == 0 && !part                       ? Qt::Unchecked
+                                                                              : Qt::PartiallyChecked);
+            continue;
+        }
+        const int idx = it->data(kRoleIndex).toInt();
+        if (idx < 0 || idx >= m_changes.size())
+            continue;
+        const QString &p = m_changes[idx].path;
+        it->setCheckState(m_excluded.contains(p) ? Qt::Unchecked : m_partial.contains(p) ? Qt::PartiallyChecked : Qt::Checked);
+    }
+    m_changesList->viewport()->update();
+}
+
+QString MainWindow::listOf(const QString &path) const
+{
+    return m_fileList.value(path, m_changelists.value(0));
+}
+
+static QString changelistSettingsKey(const QString &repo)
+{
+    QString norm = QDir::cleanPath(repo);
+#ifdef Q_OS_WIN
+    norm = norm.toLower();
+#endif
+    return QStringLiteral("changelists/")
+           + QString::fromLatin1(QCryptographicHash::hash(norm.toUtf8(), QCryptographicHash::Sha1).toHex());
+}
+
+void MainWindow::loadChangelists()
+{
+    m_changelists = QStringList{tr("Changes")};
+    m_activeList = m_changelists.first();
+    m_fileList.clear();
+    if (m_repo.isEmpty())
+        return;
+    const QVariantMap map = QSettings().value(changelistSettingsKey(m_repo)).toMap();
+    const QStringList lists = map.value(QStringLiteral("lists")).toStringList();
+    if (!lists.isEmpty())
+        m_changelists = lists;
+    m_activeList = map.value(QStringLiteral("active")).toString();
+    if (!m_changelists.contains(m_activeList))
+        m_activeList = m_changelists.first();
+    const QVariantMap files = map.value(QStringLiteral("files")).toMap();
+    for (auto it = files.cbegin(); it != files.cend(); ++it)
+        if (m_changelists.contains(it.value().toString()))
+            m_fileList.insert(it.key(), it.value().toString());
+}
+
+void MainWindow::saveChangelists()
+{
+    if (m_repo.isEmpty())
+        return;
+    QSettings s;
+    const QString key = changelistSettingsKey(m_repo);
+    if (m_changelists.size() <= 1) {
+        s.remove(key);
+        return;
+    }
+    QVariantMap files; // every file is recorded, so changing the active list never moves existing ones
+    for (auto it = m_fileList.cbegin(); it != m_fileList.cend(); ++it)
+        files.insert(it.key(), it.value());
+    s.setValue(key, QVariantMap{{QStringLiteral("lists"), m_changelists},
+                                {QStringLiteral("active"), m_activeList},
+                                {QStringLiteral("files"), files}});
+}
+
+void MainWindow::moveToChangelist(const QStringList &paths, const QString &list)
+{
+    if (!m_changelists.contains(list))
+        return;
+    for (const QString &p : paths)
+        m_fileList.insert(p, list);
+    saveChangelists();
+    QString selected;
+    if (const int i = currentChangeIndex(); i >= 0)
+        selected = m_changes[i].path;
+    populateChanges(selected);
+}
+
+void MainWindow::newChangelist(const QStringList &paths)
+{
+    bool ok = false;
+    const QString name = QInputDialog::getText(this, tr("New changelist"), tr("Name:"), QLineEdit::Normal, QString(), &ok).trimmed();
+    if (!ok || name.isEmpty())
+        return;
+    if (m_changelists.contains(name)) {
+        showError(tr("New changelist"), tr("A changelist named \"%1\" already exists.").arg(name));
+        return;
+    }
+    if (m_changelists.size() == 1) // the files changed so far stay in the default list
+        for (const FileChange &c : std::as_const(m_changes))
+            m_fileList.insert(c.path, m_changelists.first());
+    m_changelists << name;
+    moveToChangelist(paths, name); // also saves and redraws
+}
+
+void MainWindow::changelistMenu(const QString &list, const QPoint &globalPos)
+{
+    QStringList paths;
+    for (const FileChange &c : std::as_const(m_changes))
+        if (listOf(c.path) == list)
+            paths << c.path;
+    const bool isDefault = list == m_changelists.first();
+    QMenu menu(this);
+    QAction *active = menu.addAction(tr("Set as active changelist"), this, [this, list] {
+        m_activeList = list;
+        saveChangelists();
+        populateChanges(QString());
+    });
+    active->setEnabled(list != m_activeList);
+    active->setToolTip(tr("New changes are added to the active changelist"));
+    menu.addAction(tr("Commit only this changelist"), this, [this, list] {
+        for (const FileChange &c : std::as_const(m_changes)) {
+            if (listOf(c.path) == list) {
+                m_excluded.remove(c.path);
+            } else {
+                m_excluded.insert(c.path);
+                m_partial.remove(c.path);
+            }
+        }
+        syncCheckStates();
+        updateSelectAll();
+        updateCommitButton();
+        if (m_summary->text().trimmed().isEmpty() && list != m_changelists.first())
+            m_summary->setText(list); // like an IDE: the changelist name as the commit summary
+        m_summary->setFocus();
+    })->setEnabled(!paths.isEmpty());
+    menu.addSeparator();
+    menu.addAction(tr("New changelist…"), this, [this] { newChangelist({}); });
+    menu.addAction(tr("Rename…"), this, [this, list] {
+        bool ok = false;
+        const QString name = QInputDialog::getText(this, tr("Rename changelist"), tr("Name:"), QLineEdit::Normal, list, &ok).trimmed();
+        if (!ok || name.isEmpty() || name == list)
+            return;
+        if (m_changelists.contains(name)) {
+            showError(tr("Rename changelist"), tr("A changelist named \"%1\" already exists.").arg(name));
+            return;
+        }
+        m_changelists[m_changelists.indexOf(list)] = name;
+        for (auto it = m_fileList.begin(); it != m_fileList.end(); ++it)
+            if (it.value() == list)
+                it.value() = name;
+        if (m_activeList == list)
+            m_activeList = name;
+        saveChangelists();
+        populateChanges(QString());
+    });
+    menu.addAction(tr("Delete (files go back to \"%1\")").arg(m_changelists.first()), this, [this, list] {
+        m_changelists.removeAll(list);
+        for (auto it = m_fileList.begin(); it != m_fileList.end();)
+            it = it.value() == list ? m_fileList.erase(it) : std::next(it);
+        if (m_activeList == list)
+            m_activeList = m_changelists.first();
+        saveChangelists();
+        populateChanges(QString());
+    })->setEnabled(!isDefault);
+    menu.exec(globalPos);
+}
+
+void MainWindow::setGroupByFolder(bool on)
+{
+    if (m_groupByFolder == on)
+        return;
+    m_groupByFolder = on;
+    QSettings().setValue(QStringLiteral("groupByFolder"), on);
+    QString selected;
+    if (const int i = currentChangeIndex(); i >= 0)
+        selected = m_changes[i].path;
+    populateChanges(selected);
+    populateCommitFiles();
+}
+
+void MainWindow::populateCommitFiles()
+{
+    QString selected;
+    if (const auto sel = m_commitFiles->selectedItems(); !sel.isEmpty())
+        selected = sel.first()->data(kRoleIndex).toString();
+    QSignalBlocker block(m_commitFiles);
+    m_commitFiles->clear();
+    QStringList paths;
+    for (const FileChange &c : std::as_const(m_commitFileChanges))
+        paths << c.path;
+    QListWidgetItem *toSelect = nullptr;
+    fillFileList(m_commitFiles, paths, m_groupByFolder, m_collapsedCommit, false, [&](int i) {
+        const FileChange &c = m_commitFileChanges[i];
+        auto *item = new QListWidgetItem(statusIcon(c), displayPath(c));
+        item->setData(kRoleIndex, c.path);
+        item->setData(kRoleOrig, c.origPath);
+        item->setData(Qt::UserRole + 2, QChar::fromLatin1(c.x));
+        item->setToolTip(displayPath(c));
+        if (!selected.isEmpty() && c.path == selected)
+            toSelect = item;
+        return item;
+    });
+    if (toSelect)
+        m_commitFiles->setCurrentItem(toSelect);
 }
 
 void MainWindow::applyBranches(const QByteArray &raw)
@@ -1097,6 +1580,14 @@ void MainWindow::showChangeDiff(int index, bool keepScroll)
         return;
     }
     const FileChange c = m_changes[index];
+    if (!c.isConflicted() && ImageDiffView::isImagePath(c.path)) {
+        noPicking();
+        const QString oldPath = c.origPath.isEmpty() ? c.path : c.origPath;
+        const QString before = (m_hasHead && !c.isUntracked()) ? QStringLiteral("HEAD:") + oldPath : QString();
+        const QString file = absPath(c.path);
+        showImageDiff(before, QString(), QFileInfo::exists(file) ? file : QString(), c.path, token);
+        return;
+    }
     if (c.isConflicted() || c.isUntracked())
         noPicking();
     if (c.isConflicted()) {
@@ -1147,8 +1638,75 @@ void MainWindow::showChangeDiff(int index, bool keepScroll)
     });
 }
 
+// Loads both versions of an image and shows them as pictures. A version is given as a git object
+// spec ("rev:path"), or for the working tree as a file on disk; an empty spec means it does not exist.
+void MainWindow::showImageDiff(const QString &beforeSpec, const QString &afterSpec, const QString &afterFile,
+                               const QString &path, quint64 token)
+{
+    constexpr qint64 kMaxImageBytes = 64 * 1024 * 1024;
+    const QString repo = m_repo;
+    auto show = [this, token, repo, path, afterSpec, afterFile](const ImageVersion &before) {
+        if (token != m_diffToken || repo != m_repo)
+            return;
+        if (!afterFile.isEmpty()) {
+            QFile f(afterFile);
+            ImageVersion after;
+            if (f.size() > kMaxImageBytes) {
+                m_diff->setMessage(tr("%1\n\nImage too large to preview").arg(path));
+                return;
+            }
+            if (f.open(QIODevice::ReadOnly))
+                after = ImageVersion::decode(f.readAll(), path);
+            m_diff->setImages(before, after);
+            return;
+        }
+        if (afterSpec.isEmpty()) {
+            m_diff->setImages(before, ImageVersion());
+            return;
+        }
+        m_git->run(repo, {QStringLiteral("cat-file"), QStringLiteral("blob"), afterSpec},
+                   [this, token, repo, path, before](const GitResult &r) {
+                       if (token != m_diffToken || repo != m_repo)
+                           return;
+                       m_diff->setImages(before, r.ok() ? ImageVersion::decode(r.out, path) : ImageVersion());
+                   });
+    };
+    if (beforeSpec.isEmpty()) {
+        show(ImageVersion());
+        return;
+    }
+    // Fails for a file that did not exist there (new file, root commit): then there is no "before".
+    m_git->run(repo, {QStringLiteral("cat-file"), QStringLiteral("blob"), beforeSpec}, [path, show](const GitResult &r) {
+        show(r.ok() ? ImageVersion::decode(r.out, path) : ImageVersion());
+    });
+}
+
 void MainWindow::onChangeItemChanged(QListWidgetItem *item)
 {
+    if (!item->data(ChangeDelegate::KeyRole).toString().isEmpty()) {
+        // A folder's or changelist's checkbox (un)checks every file below it.
+        const bool on = item->checkState() == Qt::Checked;
+        const QString folder = item->data(kRoleFolder).toString();
+        const QString prefix = folder.isEmpty() ? QString() : folder + QLatin1Char('/');
+        const QString list = item->data(ChangeDelegate::ListRole).toString();
+        for (const FileChange &c : std::as_const(m_changes)) {
+            if (!c.path.startsWith(prefix) || (!list.isEmpty() && listOf(c.path) != list))
+                continue;
+            if (on)
+                m_excluded.remove(c.path);
+            else
+                m_excluded.insert(c.path);
+            m_partial.remove(c.path);
+            if (c.path == m_diffPath) {
+                m_diff->setExcludedLines({});
+                m_diff->setLineSelectable(canPickLines(c));
+            }
+        }
+        syncCheckStates();
+        updateSelectAll();
+        updateCommitButton();
+        return;
+    }
     const int i = item->data(kRoleIndex).toInt();
     if (i < 0 || i >= m_changes.size())
         return;
@@ -1170,7 +1728,8 @@ void MainWindow::onChangeItemChanged(QListWidgetItem *item)
             m_diff->setLineSelectable(canPickLines(m_changes[it->data(kRoleIndex).toInt()]));
         }
     }
-    m_changesList->viewport()->update();
+    block.unblock();
+    syncCheckStates(); // folder rows follow their files
     updateSelectAll();
     updateCommitButton();
 }
@@ -1183,16 +1742,11 @@ void MainWindow::onSelectAllClicked()
     m_excluded.clear();
     m_partial.clear();
     m_diff->setExcludedLines({});
-    for (int i = 0; i < m_changesList->count(); ++i) {
-        QListWidgetItem *it = m_changesList->item(i);
-        if (all) {
-            it->setCheckState(Qt::Unchecked);
-            m_excluded.insert(m_changes[it->data(kRoleIndex).toInt()].path);
-        } else {
-            it->setCheckState(Qt::Checked);
-        }
-    }
-    m_changesList->viewport()->update();
+    if (all)
+        for (const FileChange &c : std::as_const(m_changes))
+            m_excluded.insert(c.path);
+    block.unblock();
+    syncCheckStates();
     updateSelectAll();
     updateCommitButton();
 }
@@ -1355,9 +1909,15 @@ void MainWindow::commit()
 
 void MainWindow::changesContextMenu(const QPoint &pos)
 {
+    if (QListWidgetItem *at = m_changesList->itemAt(pos); at && at->data(kRoleIndex).toInt() < 0) {
+        if (const QString list = at->data(ChangeDelegate::ListHeaderRole).toString(); !list.isEmpty())
+            changelistMenu(list, m_changesList->viewport()->mapToGlobal(pos));
+        return;
+    }
     QList<int> indexes;
     for (QListWidgetItem *it : m_changesList->selectedItems())
-        indexes << it->data(kRoleIndex).toInt();
+        if (const int i = it->data(kRoleIndex).toInt(); i >= 0 && i < m_changes.size())
+            indexes << i;
     if (indexes.isEmpty())
         return;
     const FileChange first = m_changes[indexes.first()];
@@ -1371,6 +1931,17 @@ void MainWindow::changesContextMenu(const QPoint &pos)
                        [this, path] { resolveConflict(path, ConflictResolution::MarkResolved); });
         menu.addSeparator();
     }
+    QStringList selPaths;
+    for (int i : std::as_const(indexes))
+        selPaths << m_changes[i].path;
+    QMenu *move = menu.addMenu(tr("Move to changelist"));
+    for (const QString &list : std::as_const(m_changelists)) {
+        QAction *a = move->addAction(list, this, [this, selPaths, list] { moveToChangelist(selPaths, list); });
+        a->setEnabled(std::any_of(selPaths.cbegin(), selPaths.cend(), [&](const QString &p) { return listOf(p) != list; }));
+    }
+    move->addSeparator();
+    move->addAction(tr("New changelist…"), this, [this, selPaths] { newChangelist(selPaths); });
+    menu.addSeparator();
     menu.addAction(indexes.size() == 1 ? tr("Discard changes…") : tr("Discard %1 files…").arg(indexes.size()),
                    this, [this, indexes] { discardChanges(indexes); });
     menu.addSeparator();
@@ -1484,7 +2055,7 @@ void MainWindow::onCommitSelected()
     const auto sel = m_historyList->selectedItems();
     if (sel.isEmpty()) {
         m_commitFiles->clear();
-        m_commitHeader->hide();
+        m_commitHeaderScroll->hide();
         m_diff->setMessage(m_commits.isEmpty() ? tr("No commits yet") : tr("Select a commit to see its changes"));
         return;
     }
@@ -1500,7 +2071,7 @@ void MainWindow::onCommitSelected()
                        return;
                    if (r.ok()) {
                        m_commitHeader->setCommit(CommitDetails::parse(r.out));
-                       m_commitHeader->show();
+                       m_commitHeaderScroll->show();
                    }
                });
     // The commit's changes only: the message is shown above in the commit header.
@@ -1523,15 +2094,8 @@ void MainWindow::onCommitSelected()
                [this, sha, repo](const GitResult &r) {
                    if (sha != m_selectedCommit || repo != m_repo)
                        return;
-                   QSignalBlocker block(m_commitFiles);
-                   m_commitFiles->clear();
-                   for (const FileChange &c : GitParse::nameStatus(r.out)) {
-                       auto *item = new QListWidgetItem(statusIcon(c), displayPath(c));
-                       item->setData(kRoleIndex, c.path);
-                       item->setData(kRoleOrig, c.origPath);
-                       item->setData(Qt::UserRole + 2, QChar::fromLatin1(c.x));
-                       m_commitFiles->addItem(item);
-                   }
+                   m_commitFileChanges = GitParse::nameStatus(r.out);
+                   populateCommitFiles();
                });
 }
 
@@ -1542,6 +2106,14 @@ void MainWindow::onCommitFileSelected()
         return;
     const QString path = sel.first()->data(kRoleIndex).toString();
     const QString orig = sel.first()->data(kRoleOrig).toString();
+    if (ImageDiffView::isImagePath(path)) {
+        const QChar st = sel.first()->data(Qt::UserRole + 2).toChar();
+        const QString before = st == QLatin1Char('A') ? QString()
+                                                      : m_selectedCommit + QStringLiteral("^:") + (orig.isEmpty() ? path : orig);
+        const QString after = st == QLatin1Char('D') ? QString() : m_selectedCommit + QLatin1Char(':') + path;
+        showImageDiff(before, after, QString(), path, ++m_diffToken);
+        return;
+    }
     QStringList args{QStringLiteral("show"), QStringLiteral("--no-color"), QStringLiteral("--no-ext-diff"), QStringLiteral("-M"),
                      QStringLiteral("--diff-merges=first-parent"), QStringLiteral("--format="), m_selectedCommit, QStringLiteral("--")};
     if (!orig.isEmpty())

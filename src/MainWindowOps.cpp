@@ -580,17 +580,8 @@ bool MainWindow::canPickLines(const FileChange &c) const
 
 void MainWindow::refreshCheckState(const QString &path)
 {
-    QSignalBlocker block(m_changesList);
-    for (int i = 0; i < m_changesList->count(); ++i) {
-        QListWidgetItem *it = m_changesList->item(i);
-        const int idx = it->data(Qt::UserRole).toInt();
-        if (idx < 0 || idx >= m_changes.size() || m_changes[idx].path != path)
-            continue;
-        it->setCheckState(m_excluded.contains(path) ? Qt::Unchecked
-                          : m_partial.contains(path) ? Qt::PartiallyChecked
-                                                     : Qt::Checked);
-    }
-    m_changesList->viewport()->update();
+    Q_UNUSED(path);
+    syncCheckStates();
     updateSelectAll();
     updateCommitButton();
 }

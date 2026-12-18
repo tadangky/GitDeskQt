@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Build GitDesk Qt on Linux (or macOS).
 #
-# Ubuntu/Debian 24.04+:  sudo apt install build-essential cmake ninja-build qt6-base-dev git qtkeychain-qt6-dev
-# Fedora:                sudo dnf install gcc-c++ cmake ninja-build qt6-qtbase-devel git qtkeychain-qt6-devel
-# Arch:                  sudo pacman -S base-devel cmake ninja qt6-base git qtkeychain-qt6
+# Ubuntu/Debian 24.04+:  sudo apt install build-essential cmake ninja-build qt6-base-dev qt6-svg-dev git qtkeychain-qt6-dev
+# Fedora:                sudo dnf install gcc-c++ cmake ninja-build qt6-qtbase-devel qt6-qtsvg-devel git qtkeychain-qt6-devel
+# Arch:                  sudo pacman -S base-devel cmake ninja qt6-base qt6-svg git qtkeychain-qt6
 #
 # Without the qtkeychain package, CMake downloads QtKeychain 0.14.0 (hash-checked) and builds it;
 # that needs pkg-config and libsecret (libsecret-1-dev / libsecret-devel / libsecret).

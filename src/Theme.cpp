@@ -93,7 +93,9 @@ QListWidget::item:hover:!selected { background: @hover@; }
 
 #changesHeader { background: @header@; border-bottom: 1px solid @border@; }
 #opBanner { background: @header@; border-bottom: 1px solid @border@; border-left: 3px solid @warning@; }
-#commitHeader { background: @panel@; border-bottom: 1px solid @border@; }
+#commitHeader, #commitHeaderScroll { background: @panel@; }
+QSplitter#commitSplitter::handle:vertical { height: 5px; background: @panel@; border-bottom: 1px solid @border@; }
+QSplitter#commitSplitter::handle:vertical:hover { background: @accent@; }
 #commitSubject { font-size: 12.5pt; font-weight: 600; }
 #commitBody { color: @text@; }
 #commitSha { font-family: "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace; color: @muted@; }
@@ -125,6 +127,7 @@ QPushButton#primary:disabled { background: @hover@; border-color: @border@; colo
 
 QToolButton#flatTool { background: transparent; border: none; border-radius: 6px; padding: 6px; }
 QToolButton#flatTool:hover { background: @hover@; }
+QToolButton#flatTool:checked { background: @selection@; }
 
 QSplitter::handle { background: @border@; }
 QSplitter::handle:horizontal { width: 1px; }

@@ -27,6 +27,7 @@ class QStackedWidget;
 class QTabWidget;
 class QToolButton;
 class CommitHeader;
+class QScrollArea;
 class DiffView;
 class GitRunner;
 class HeaderButton;
@@ -81,6 +82,8 @@ private:
     // changes
     int currentChangeIndex() const;
     void showChangeDiff(int index, bool keepScroll);
+    void showImageDiff(const QString &beforeSpec, const QString &afterSpec, const QString &afterFile,
+                       const QString &path, quint64 token);
     void onChangeItemChanged(QListWidgetItem *item);
     void onSelectAllClicked();
     void updateSelectAll();
@@ -140,6 +143,16 @@ private:
     bool canPickLines(const FileChange &c) const;
     void onExcludedLinesChanged(const QSet<int> &lines);
     void refreshCheckState(const QString &path);
+    void syncCheckStates();
+    void populateChanges(const QString &selected);
+    void populateCommitFiles();
+    void setGroupByFolder(bool on);
+    void loadChangelists();
+    void saveChangelists();
+    QString listOf(const QString &path) const;
+    void moveToChangelist(const QStringList &paths, const QString &list);
+    void newChangelist(const QStringList &paths);
+    void changelistMenu(const QString &list, const QPoint &globalPos);
     void commitPartial(std::shared_ptr<QTemporaryFile> msgFile, bool amend, const QStringList &fullPaths,
                        const QStringList &partialPaths, std::function<void(bool)> finish);
     void openTerminal();
@@ -186,6 +199,8 @@ private:
 
     DiffView *m_diff = nullptr;
     CommitHeader *m_commitHeader = nullptr;
+    QScrollArea *m_commitHeaderScroll = nullptr;
+    QSplitter *m_commitSplitter = nullptr;
     QLabel *m_statusLabel = nullptr;
     QProgressBar *m_busy = nullptr;
 
@@ -216,6 +231,16 @@ private:
     QAction *m_actThemeLight = nullptr;
     QAction *m_actThemeDark = nullptr;
     QAction *m_actSplitDiff = nullptr;
+    QAction *m_actGroupFolders = nullptr;
+    QToolButton *m_groupButton = nullptr;
+    bool m_groupByFolder = true;
+    QSet<QString> m_collapsedChanges; // folder rows collapsed in the changes list
+    QSet<QString> m_collapsedCommit;  // ... and in the commit's file list
+    QVector<FileChange> m_commitFileChanges;
+    // Changelists (local only, per repository): named groups of changed files, like an IDE's.
+    QStringList m_changelists;          // the first one is the default list
+    QString m_activeList;               // new changes go here
+    QHash<QString, QString> m_fileList; // path -> changelist
     QAction *m_actGlobalConfig = nullptr;
     QAction *m_actAccounts = nullptr;
     QAction *m_actPublishHosted = nullptr;

@@ -20,11 +20,11 @@ Requires Qt **≥ 6.4**, CMake, a C++17 compiler and git.
 
 ```bash
 # Ubuntu 24.04+ / Debian 12+
-sudo apt install build-essential cmake ninja-build qt6-base-dev git qtkeychain-qt6-dev
+sudo apt install build-essential cmake ninja-build qt6-base-dev qt6-svg-dev git qtkeychain-qt6-dev
 # Fedora
-sudo dnf install gcc-c++ cmake ninja-build qt6-qtbase-devel git qtkeychain-qt6-devel
+sudo dnf install gcc-c++ cmake ninja-build qt6-qtbase-devel qt6-qtsvg-devel git qtkeychain-qt6-devel
 # Arch
-sudo pacman -S base-devel cmake ninja qt6-base git qtkeychain-qt6
+sudo pacman -S base-devel cmake ninja qt6-base qt6-svg git qtkeychain-qt6
 
 chmod +x build.sh
 ./build.sh
@@ -55,6 +55,16 @@ automatically on the first `build.bat`.
   Split view pairs removed and added lines and highlights the part of the line that changed.
   The diff pane shows old and new line numbers and +/− counts.
 - Branches: switch, create, delete, merge, check out a remote branch; stash / pop
+- **Group files by folder** (folder button above the list, or View → Group files by folder): a collapsible tree
+  like an IDE's, with a checkbox per folder
+- **Changelists** (like Android Studio): split your changes into named lists (right-click a file → Move to
+  changelist → New changelist…), drag files from one list to another, tick a whole list to commit just it
+  ("Commit only this changelist" also fills the summary). New changes go to the *active* list. Stored locally
+  per repository, nothing is written to the repository
+- **Images**: PNG, JPEG, GIF, BMP, ICO, WebP, TIFF and SVG files are shown as pictures, before and after
+  side by side
+- **History**: the selected commit's message, author, date, refs, SHA (with Copy) and parents are shown in a
+  resizable panel above its changes; git's header lines (`diff --git`, `index`, `---`, `+++`) are hidden
 - **Commit only some lines**: click a line number (or a hunk header) in the diff to leave it out of the commit;
   the file then shows a partial checkbox. Works in both unified and split view, for modified files.
 - **Amend** the last commit (checkbox above the Commit button, or History → right-click the top commit) and
