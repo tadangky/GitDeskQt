@@ -14,6 +14,7 @@
 #include <QAction>
 #include <QActionGroup>
 #include <QApplication>
+#include <QPointer>
 #include <QCryptographicHash>
 #include <QCheckBox>
 #include <QClipboard>
@@ -284,11 +285,47 @@ QString fileManagerName()
 
 // ───────────────────────────────── setup ─────────────────────────────────
 
-MainWindow::MainWindow(QWidget *parent)
+namespace {
+QList<QPointer<MainWindow>> &allWindows()
+{
+    static QList<QPointer<MainWindow>> windows;
+    return windows;
+}
+} // namespace
+
+MainWindow *MainWindow::openWindow(const QString &repo)
+{
+    if (!repo.isEmpty()) {
+        for (const QPointer<MainWindow> &w : std::as_const(allWindows()))
+            if (w && QDir::cleanPath(w->m_repo).compare(QDir::cleanPath(repo), Qt::CaseInsensitive) == 0) {
+                w->showNormal();
+                w->raise();
+                w->activateWindow();
+                return w;
+            }
+    }
+    auto *w = new MainWindow(repo, false);
+    w->setAttribute(Qt::WA_DeleteOnClose);
+    // Cascade from the window that asked, so the new one is visibly separate.
+    if (QWidget *from = QApplication::activeWindow())
+        w->move(from->pos() + QPoint(36, 36));
+    w->show();
+    return w;
+}
+
+MainWindow::~MainWindow()
+{
+    allWindows().removeAll(this);
+}
+
+MainWindow::MainWindow(const QString &initialRepo, bool restoreLast, QWidget *parent)
     : QMainWindow(parent)
     , m_git(new GitRunner(this))
 {
-    Theme::apply(static_cast<Theme::Mode>(QSettings().value(QStringLiteral("theme"), 0).toInt()));
+    allWindows().removeAll(nullptr);
+    allWindows().append(this);
+    if (allWindows().size() == 1) // the theme is application-wide: apply it once
+        Theme::apply(static_cast<Theme::Mode>(QSettings().value(QStringLiteral("theme"), 0).toInt()));
     GitRunner::setCredentialHosts(AccountStore::instance().hosts());
     connect(&AccountStore::instance(), &AccountStore::changed, this,
             [] { GitRunner::setCredentialHosts(AccountStore::instance().hosts()); });
@@ -297,7 +334,9 @@ MainWindow::MainWindow(QWidget *parent)
     setupMenus();
     setupUi();
     updateThemedIcons();
-    loadSettings();
+    loadSettings(restoreLast && initialRepo.isEmpty());
+    if (!initialRepo.isEmpty())
+        QTimer::singleShot(0, this, [this, initialRepo] { addRepositoryPath(initialRepo); }); // adds it if needed, opens it
     updateEnabled();
     updateSyncButton();
     updateRepoButton();
@@ -389,6 +428,20 @@ void MainWindow::setupActions()
 void MainWindow::setupMenus()
 {
     auto *file = menuBar()->addMenu(tr("&File"));
+    file->addAction(tr("New &window"), QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_N), this, [] { openWindow(QString()); });
+    QMenu *openIn = file->addMenu(tr("Open repository in new window"));
+    connect(openIn, &QMenu::aboutToShow, this, [this, openIn] {
+        openIn->clear();
+        reloadRepoList();
+        for (const QString &r : std::as_const(m_repos)) {
+            QAction *a = openIn->addAction(QFileInfo(r).fileName(), this, [r] { openWindow(r); });
+            a->setToolTip(QDir::toNativeSeparators(r));
+            a->setEnabled(QDir(r).exists());
+        }
+        if (m_repos.isEmpty())
+            openIn->addAction(tr("(no repositories yet)"))->setEnabled(false);
+    });
+    file->addSeparator();
     file->addAction(m_actAddRepo);
     file->addAction(m_actClone);
     file->addAction(m_actNewRepo);
@@ -399,7 +452,8 @@ void MainWindow::setupMenus()
     file->addAction(m_actGlobalConfig);
     file->addAction(m_actOpenSettingsDir);
     file->addSeparator();
-    file->addAction(tr("E&xit"), QKeySequence::Quit, this, &QWidget::close);
+    file->addAction(tr("Close window"), QKeySequence(Qt::CTRL | Qt::Key_W), this, &QWidget::close);
+    file->addAction(tr("E&xit"), QKeySequence::Quit, qApp, &QApplication::closeAllWindows);
 
     auto *view = menuBar()->addMenu(tr("&View"));
     view->addAction(tr("Changes"), QKeySequence(Qt::CTRL | Qt::Key_1), this, [this] { m_tabs->setCurrentIndex(0); });
@@ -537,7 +591,16 @@ void MainWindow::setupUi()
     m_repoPopup->addFooterButton(tr("Add local repository…"), Icons::Folder, [this] { addExistingRepository(); });
     m_repoPopup->addFooterButton(tr("Clone repository…"), Icons::Clone, [this] { cloneRepository(); });
     m_repoPopup->addFooterButton(tr("New repository…"), Icons::Plus, [this] { createRepository(); });
-    connect(m_repoPopup, &PopupList::activated, this, &MainWindow::openRepository);
+    connect(m_repoPopup, &PopupList::activated, this, [this](const QString &repo) {
+        for (const QPointer<MainWindow> &w : std::as_const(allWindows()))
+            if (w && w != this && QDir::cleanPath(w->m_repo).compare(QDir::cleanPath(repo), Qt::CaseInsensitive) == 0) {
+                w->showNormal(); // already open in another window: go there instead of opening it twice
+                w->raise();
+                w->activateWindow();
+                return;
+            }
+        openRepository(repo);
+    });
 
     m_branchPopup = new PopupList(tr("Branches"), this);
     m_branchPopup->addFooterButton(tr("New branch…"), Icons::Plus, [this] { newBranch(); });
@@ -690,10 +753,33 @@ void MainWindow::setupUi()
     m_commitFiles->setUniformItemSizes(true);
     m_commitFiles->setTextElideMode(Qt::ElideMiddle);
     m_commitFiles->setIconSize(QSize(16, 16));
+    // Files of the selected commit, with a header that holds the folder-grouping toggle.
+    auto *filesPane = new QWidget;
+    auto *fv = new QVBoxLayout(filesPane);
+    fv->setContentsMargins(0, 0, 0, 0);
+    fv->setSpacing(0);
+    auto *filesHeader = new QWidget;
+    filesHeader->setObjectName(QStringLiteral("changesHeader"));
+    filesHeader->setAttribute(Qt::WA_StyledBackground);
+    auto *fh = new QHBoxLayout(filesHeader);
+    fh->setContentsMargins(14, 6, 10, 6);
+    m_commitFilesLabel = new QLabel;
+    m_commitFilesLabel->setObjectName(QStringLiteral("sectionLabel"));
+    fh->addWidget(m_commitFilesLabel);
+    fh->addStretch(1);
+    m_commitGroupButton = new QToolButton;
+    m_commitGroupButton->setObjectName(QStringLiteral("flatTool"));
+    m_commitGroupButton->setDefaultAction(m_actGroupFolders);
+    m_commitGroupButton->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    m_commitGroupButton->setCursor(Qt::PointingHandCursor);
+    m_commitGroupButton->setToolTip(tr("Group files by folder (Ctrl+Shift+F)"));
+    fh->addWidget(m_commitGroupButton);
+    fv->addWidget(filesHeader);
+    fv->addWidget(m_commitFiles, 1);
     m_historySplitter->addWidget(m_historyList);
-    m_historySplitter->addWidget(m_commitFiles);
+    m_historySplitter->addWidget(filesPane);
     m_historySplitter->setStretchFactor(0, 3);
-    m_historySplitter->setStretchFactor(1, 1);
+    m_historySplitter->setStretchFactor(1, 2);
 
     connect(m_historyList, &QListWidget::itemSelectionChanged, this, &MainWindow::onCommitSelected);
     connect(m_historyList, &QListWidget::customContextMenuRequested, this, &MainWindow::historyContextMenu);
@@ -786,8 +872,16 @@ void MainWindow::setTheme(Theme::Mode mode)
 {
     Theme::apply(mode);
     QSettings().setValue(QStringLiteral("theme"), static_cast<int>(mode));
-    updateThemedIcons();
-    applyTitleBarTheme();
+    for (const QPointer<MainWindow> &w : std::as_const(allWindows())) {
+        if (!w)
+            continue;
+        w->updateThemedIcons();
+        w->applyTitleBarTheme();
+        QAction *a = mode == Theme::Mode::System ? w->m_actThemeSystem
+                     : mode == Theme::Mode::Light ? w->m_actThemeLight
+                                                  : w->m_actThemeDark;
+        a->setChecked(true);
+    }
 }
 
 void MainWindow::showEvent(QShowEvent *e)
@@ -839,6 +933,7 @@ void MainWindow::updateThemedIcons()
             it->setIcon(statusIcon(m_changes[idx]));
     }
     m_groupButton->setIcon(Icons::get(Icons::Folder, c.muted));
+    m_commitGroupButton->setIcon(Icons::get(Icons::Folder, c.muted));
     m_actGroupFolders->setIcon(Icons::get(Icons::Folder, c.muted));
     for (int i = 0; i < m_commitFiles->count(); ++i) {
         QListWidgetItem *it = m_commitFiles->item(i);
@@ -867,7 +962,7 @@ QIcon MainWindow::statusIcon(const FileChange &c) const
     return Icons::status(QChar(0x2022), t.warning);
 }
 
-void MainWindow::loadSettings()
+void MainWindow::loadSettings(bool openLast)
 {
     QSettings s;
     restoreGeometry(s.value(QStringLiteral("geometry")).toByteArray());
@@ -876,6 +971,8 @@ void MainWindow::loadSettings()
     m_tabs->setCurrentIndex(qBound(0, s.value(QStringLiteral("tab"), 0).toInt(), 1));
     m_commitSplitter->restoreState(s.value(QStringLiteral("commitSplitter")).toByteArray());
     m_repos = s.value(QStringLiteral("repositories")).toStringList();
+    if (!openLast)
+        return;
     const QString last = s.value(QStringLiteral("lastRepository")).toString();
     if (!last.isEmpty() && m_repos.contains(last) && QDir(last).exists()) {
         openRepository(last);
@@ -894,8 +991,7 @@ void MainWindow::saveSettings()
     s.setValue(QStringLiteral("geometry"), saveGeometry());
     s.setValue(QStringLiteral("mainSplitter"), m_mainSplitter->saveState());
     s.setValue(QStringLiteral("historySplitter"), m_historySplitter->saveState());
-    s.setValue(QStringLiteral("repositories"), m_repos);
-    s.setValue(QStringLiteral("tab"), m_tabs->currentIndex());
+    s.setValue(QStringLiteral("tab"), m_tabs->currentIndex()); // the repository list is stored when it changes
     s.setValue(QStringLiteral("commitSplitter"), m_commitSplitter->saveState());
     s.setValue(QStringLiteral("lastRepository"), m_repo);
 }
@@ -937,8 +1033,20 @@ void MainWindow::updateRepoButton()
         m_repoButton->setToolTip(QDir::toNativeSeparators(m_repo));
 }
 
+// Several windows share the repository list: read it fresh before using it, write it right after a change.
+void MainWindow::reloadRepoList()
+{
+    m_repos = QSettings().value(QStringLiteral("repositories")).toStringList();
+}
+
+void MainWindow::storeRepoList()
+{
+    QSettings().setValue(QStringLiteral("repositories"), m_repos);
+}
+
 void MainWindow::showRepoPopup()
 {
+    reloadRepoList();
     QList<PopupList::Item> items;
     for (const QString &r : std::as_const(m_repos))
         items.append({QFileInfo(r).fileName(), r, QDir::toNativeSeparators(r), r == m_repo});
@@ -971,9 +1079,11 @@ void MainWindow::addRepositoryPath(const QString &path)
 #else
         const Qt::CaseSensitivity cs = Qt::CaseSensitive;
 #endif
+        reloadRepoList();
         if (!m_repos.contains(top, cs)) {
             m_repos.append(top);
             m_repos.sort(Qt::CaseInsensitive);
+            storeRepoList();
         }
         for (const QString &x : std::as_const(m_repos))
             if (x.compare(top, cs) == 0) {
@@ -1013,9 +1123,10 @@ void MainWindow::removeCurrentRepository()
                               tr("Remove \"%1\" from the list?\nFiles on disk are not touched.").arg(QFileInfo(m_repo).fileName()))
         != QMessageBox::Yes)
         return;
+    reloadRepoList();
     m_repos.removeAll(m_repo);
+    storeRepoList();
     openRepository(m_repos.value(0));
-    saveSettings();
 }
 
 void MainWindow::openRepository(const QString &path)
@@ -1040,6 +1151,8 @@ void MainWindow::openRepository(const QString &path)
     m_changesList->clear();
     m_historyList->clear();
     m_commitFiles->clear();
+    m_commitFileChanges.clear();
+    m_commitFilesLabel->clear();
     m_commitHeaderScroll->hide();
     m_branchButton->setTitle(QStringLiteral("—"));
     m_tabs->setTabText(0, tr("Changes"));
@@ -1051,7 +1164,7 @@ void MainWindow::openRepository(const QString &path)
         setWindowTitle(QStringLiteral("GitDesk Qt"));
         return;
     }
-    setWindowTitle(QStringLiteral("%1 — GitDesk Qt").arg(QFileInfo(m_repo).fileName()));
+    setWindowTitle(QFileInfo(m_repo).fileName()); // the app name is shown by the icon; "GitDeskQt — GitDesk Qt" read as a repeat
     QSettings().setValue(QStringLiteral("lastRepository"), m_repo);
     m_diff->setMessage(QString());
     refresh();
@@ -1478,6 +1591,8 @@ void MainWindow::populateCommitFiles()
     });
     if (toSelect)
         m_commitFiles->setCurrentItem(toSelect);
+    const int n = int(m_commitFileChanges.size());
+    m_commitFilesLabel->setText(n == 0 ? QString() : n == 1 ? tr("1 file changed") : tr("%1 files changed").arg(n));
 }
 
 void MainWindow::applyBranches(const QByteArray &raw)

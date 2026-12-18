@@ -2,6 +2,7 @@
 #include "MainWindow.h"
 
 #include <QApplication>
+#include <QFileInfo>
 #include <QIcon>
 #include <QSettings>
 #include <QStyleFactory>
@@ -63,7 +64,15 @@ int main(int argc, char *argv[])
     QApplication::setFont(f);
 #endif
 
-    MainWindow w;
-    w.show();
+    // "GitDeskQt <folder>" opens that repository (e.g. from a file manager or a terminal).
+    QString repo;
+    for (const QString &arg : app.arguments().mid(1))
+        if (!arg.startsWith(QLatin1Char('-')) && QFileInfo(arg).isDir()) {
+            repo = QFileInfo(arg).absoluteFilePath();
+            break;
+        }
+    auto *w = new MainWindow(repo, true);
+    w->setAttribute(Qt::WA_DeleteOnClose);
+    w->show();
     return app.exec();
 }

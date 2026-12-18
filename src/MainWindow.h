@@ -38,10 +38,19 @@ class MainWindow : public QMainWindow
 {
     Q_OBJECT
 public:
-    explicit MainWindow(QWidget *parent = nullptr);
+    // initialRepo: open this repository; otherwise restoreLast reopens the last one (or shows the welcome page).
+    explicit MainWindow(const QString &initialRepo = QString(), bool restoreLast = true, QWidget *parent = nullptr);
+    ~MainWindow() override;
+
+    // Opens another window, for `repo` (may be empty). If a window already shows that repository,
+    // that window is raised instead.
+    static MainWindow *openWindow(const QString &repo);
+    QString repository() const { return m_repo; }
 
 protected:
     void closeEvent(QCloseEvent *e) override;
+    void reloadRepoList();
+    void storeRepoList();
     void changeEvent(QEvent *e) override;
     void showEvent(QShowEvent *e) override;
 
@@ -56,7 +65,7 @@ private:
     void setupMenus();
     void setupUi();
     QWidget *createWelcomePage();
-    void loadSettings();
+    void loadSettings(bool openLast);
     void saveSettings();
     void updateEnabled();
     void setTheme(Theme::Mode mode);
@@ -233,6 +242,8 @@ private:
     QAction *m_actSplitDiff = nullptr;
     QAction *m_actGroupFolders = nullptr;
     QToolButton *m_groupButton = nullptr;
+    QToolButton *m_commitGroupButton = nullptr;
+    QLabel *m_commitFilesLabel = nullptr;
     bool m_groupByFolder = true;
     QSet<QString> m_collapsedChanges; // folder rows collapsed in the changes list
     QSet<QString> m_collapsedCommit;  // ... and in the commit's file list
