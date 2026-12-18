@@ -108,7 +108,7 @@ public:
         ActiveRole = Qt::UserRole + 28,    // changelist header rows: the active list
         PathRole = Qt::UserRole + 29,      // file rows of the changes list: the file path
     };
-    static constexpr int kIndent = 16;
+    static constexpr int kIndent = 22;
     using QStyledItemDelegate::QStyledItemDelegate;
     void paint(QPainter *p, const QStyleOptionViewItem &opt, const QModelIndex &idx) const override;
     QSize sizeHint(const QStyleOptionViewItem &opt, const QModelIndex &idx) const override;

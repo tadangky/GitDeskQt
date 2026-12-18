@@ -350,7 +350,14 @@ namespace {
 int indentOf(const QModelIndex &idx)
 {
     const QVariant d = idx.data(ChangeDelegate::DepthRole);
-    return d.isValid() ? d.toInt() * ChangeDelegate::kIndent + 14 : 0; // +14: room for the folder arrows
+    // 16 px for the folder arrows; one level = folder icon + gap, so a child lines up under its parent's name.
+    // A row shows a checkbox only when it has a check state (list items are "checkable" by default).
+    const bool checkable = idx.data(Qt::CheckStateRole).isValid();
+    if (!d.isValid()) // flat list: no arrows; plain rows still line up with the header text
+        return checkable ? 0 : 16;
+    const int indent = d.toInt() * ChangeDelegate::kIndent + 16;
+    // The style already pads the checkbox: take that back so a checkbox sits at the indent, not after it.
+    return checkable ? qMax(0, indent - 18) : indent;
 }
 
 } // namespace
@@ -409,7 +416,10 @@ void ChangeDelegate::paint(QPainter *p, const QStyleOptionViewItem &opt, const Q
         const bool collapsed = idx.data(CollapsedRole).toBool();
         p->save();
         p->setRenderHint(QPainter::Antialiasing);
-        const QPointF a(o.rect.left() - 8, o.rect.center().y() + 0.5);
+
+        const QRect check = checkable ? style->subElementRect(QStyle::SE_ItemViewItemCheckIndicator, &o, w)
+                                      : QRect(o.rect.left(), o.rect.top(), 0, o.rect.height());
+        const QPointF a((checkable ? check.left() : o.rect.left()) - 9, o.rect.center().y() + 0.5);
         QPolygonF tri;
         if (collapsed)
             tri << a + QPointF(-2.5, -4.5) << a + QPointF(2.5, 0) << a + QPointF(-2.5, 4.5);
@@ -418,9 +428,7 @@ void ChangeDelegate::paint(QPainter *p, const QStyleOptionViewItem &opt, const Q
         p->setPen(Qt::NoPen);
         p->setBrush(c.muted);
         p->drawPolygon(tri);
-        const QRect check = checkable ? style->subElementRect(QStyle::SE_ItemViewItemCheckIndicator, &o, w)
-                                      : QRect(o.rect.left(), o.rect.top(), 0, o.rect.height());
-        QRect iconRect(check.right() + (checkable ? 8 : 4), o.rect.center().y() - 8, 16, 16);
+        QRect iconRect(checkable ? check.right() + 8 : o.rect.left(), o.rect.center().y() - 8, 16, 16);
         if (listHeader.isEmpty())
             Icons::get(Icons::Folder, c.warning.isValid() ? c.warning : c.muted).paint(p, iconRect);
         else
@@ -458,7 +466,8 @@ void ChangeDelegate::paint(QPainter *p, const QStyleOptionViewItem &opt, const Q
     const QRect iconRect(o.rect.right() - iconSize - 10, o.rect.center().y() - iconSize / 2, iconSize, iconSize);
     statusIcon.paint(p, iconRect);
 
-    const QRect textRect(check.right() + 8, o.rect.top(), iconRect.left() - check.right() - 16, o.rect.height());
+    const int textLeft = checkable ? check.right() + 8 : o.rect.left(); // no checkbox: text starts at the indent
+    const QRect textRect(textLeft, o.rect.top(), iconRect.left() - textLeft - 8, o.rect.height());
     p->save();
     p->setFont(o.font);
     const QFontMetrics fm(o.font);
