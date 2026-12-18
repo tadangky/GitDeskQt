@@ -47,6 +47,22 @@ xfce4-terminal, kitty, alacritty, tilix, xterm. File mới bị discard được
 Nếu không có gói QtKeychain, CMake tự tải QtKeychain 0.14.0 (kiểm tra SHA-256 cố định) rồi build;
 khi đó cần thêm `pkg-config` và libsecret (`libsecret-1-dev`). Trên Windows việc này tự động ở lần `build.bat` đầu tiên.
 
+## Test
+
+`tests/tst_operations.cpp` điều khiển cửa sổ chính thật trên các repo tạm (một remote bare trên
+máy và hai bản clone), rồi kiểm tra kết quả bằng git: commit, commit từng dòng, amend, undo,
+push/publish, fetch/pull (kể cả khi hai nhánh rẽ hướng), tag, nhánh, xung đột merge, cherry-pick,
+rebase, revert, stash, discard, force push và chuyển repo. Test cũng đo mọi hộp thoại nó mở để tìm
+chữ bị cắt và lưu ảnh chụp các hộp thoại đó.
+
+```
+cmake -S . -B build-tests -G Ninja -DGITDESK_BUILD_TESTS=ON
+cmake --build build-tests --target GitDeskQtTests
+set QT_QPA_PLATFORM=offscreen& set QT_QPA_FONTDIR=C:\Windows\Fonts& build-tests\GitDeskQtTests.exe
+```
+
+Cài đặt, git config và HOME được chuyển sang thư mục tạm; không đụng tới dữ liệu của bạn.
+
 ## Tính năng
 
 - Thanh trên cùng: chọn repository / branch (popup có ô lọc), nút đồng bộ thông minh

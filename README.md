@@ -48,6 +48,22 @@ Without the QtKeychain package, CMake downloads QtKeychain 0.14.0 (checked again
 and builds it; that also needs `pkg-config` and libsecret (`libsecret-1-dev`). On Windows this happens
 automatically on the first `build.bat`.
 
+## Tests
+
+`tests/tst_operations.cpp` drives the real main window against throw-away repositories (a local
+bare remote plus two clones) and checks the result with git: commit, picked lines, amend, undo,
+push/publish, fetch/pull (also diverged), tags, branches, merge conflicts, cherry-pick, rebase,
+revert, stash, discard, force push and switching repositories. It also measures every dialog it
+opens for clipped text and saves screenshots of them.
+
+```
+cmake -S . -B build-tests -G Ninja -DGITDESK_BUILD_TESTS=ON
+cmake --build build-tests --target GitDeskQtTests
+set QT_QPA_PLATFORM=offscreen& set QT_QPA_FONTDIR=C:\Windows\Fonts& build-tests\GitDeskQtTests.exe
+```
+
+Settings, git config and HOME are redirected to a temporary folder; nothing of yours is touched.
+
 ## Features
 
 - Top bar: repository and branch pickers (popups with a filter box) and a smart sync button

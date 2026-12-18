@@ -1,5 +1,6 @@
 #include "GitRunner.h"
 
+#include <QRegularExpression>
 #include <QCoreApplication>
 #include <QProcess>
 #include <QProcessEnvironment>
@@ -12,9 +13,22 @@
 #  include <windows.h>
 #endif
 
+// "Counting objects: 50% (2/4)", "remote: Compressing objects: …", "Total 3 (delta 0)…": progress, not the error.
+static bool isProgressLine(const QString &line)
+{
+    static const QRegularExpression re(QStringLiteral(
+        "^(remote: )?(Enumerating|Counting|Compressing|Writing|Receiving|Resolving|Unpacking|Total|Delta compression|"
+        "Updating files|Checking out files|Filtering content)\\b"));
+    return re.match(line).hasMatch();
+}
+
 QString GitResult::errorText() const
 {
-    QString e = QString::fromUtf8(err).trimmed();
+    QStringList kept;
+    for (const QString &line : QString::fromUtf8(err).split(QRegularExpression(QStringLiteral("[\\r\\n]")), Qt::SkipEmptyParts))
+        if (!isProgressLine(line.trimmed()) && line.trimmed() != QLatin1String("remote:"))
+            kept << line;
+    QString e = kept.join(QLatin1Char('\n')).trimmed();
     if (e.isEmpty())
         e = QString::fromUtf8(out).trimmed();
     if (e.isEmpty())

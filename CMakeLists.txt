@@ -41,9 +41,8 @@ if(NOT Qt6Keychain_FOUND)
     add_library(Qt6Keychain::Qt6Keychain ALIAS qt6keychain)
 endif()
 
-qt_add_executable(GitDeskQt
-    WIN32 MACOSX_BUNDLE
-    src/main.cpp
+# Everything but main.cpp, shared with the tests.
+set(GITDESK_SOURCES
     src/GitRunner.h
     src/GitRunner.cpp
     src/GitTypes.h
@@ -71,6 +70,12 @@ qt_add_executable(GitDeskQt
     src/Icons.cpp
     src/Widgets.h
     src/Widgets.cpp
+)
+
+qt_add_executable(GitDeskQt
+    WIN32 MACOSX_BUNDLE
+    src/main.cpp
+    ${GITDESK_SOURCES}
 )
 
 qt_add_resources(GitDeskQt "ui_images"
@@ -114,6 +119,36 @@ install(TARGETS GitDeskQt
     BUNDLE DESTINATION .
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
+
+# End-to-end tests: drive the real main window against throw-away repositories.
+# cmake -DGITDESK_BUILD_TESTS=ON …, then ctest (or run GitDeskQtTests directly).
+option(GITDESK_BUILD_TESTS "Build the GitDesk Qt tests" OFF)
+if(GITDESK_BUILD_TESTS)
+    find_package(Qt6 REQUIRED COMPONENTS Test)
+    enable_testing()
+    qt_add_executable(GitDeskQtTests
+        tests/tst_operations.cpp
+        ${GITDESK_SOURCES}
+    )
+    qt_add_resources(GitDeskQtTests "test_ui_images"
+        PREFIX "/ui"
+        BASE resources
+        FILES
+            resources/check.png
+            resources/partial.png
+    )
+    target_include_directories(GitDeskQtTests PRIVATE src)
+    target_compile_definitions(GitDeskQtTests PRIVATE GITDESK_VERSION="${PROJECT_VERSION}")
+    target_link_libraries(GitDeskQtTests
+        PRIVATE
+            Qt6::Widgets
+            Qt6::Network
+            Qt6::Svg
+            Qt6::Test
+            Qt6Keychain::Qt6Keychain
+    )
+    add_test(NAME GitDeskQtTests COMMAND GitDeskQtTests)
+endif()
 
 if(UNIX AND NOT APPLE)
     install(FILES packaging/linux/gitdesk-qt.desktop

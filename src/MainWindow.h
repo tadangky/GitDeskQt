@@ -55,6 +55,7 @@ protected:
     void showEvent(QShowEvent *e) override;
 
 private:
+    friend class OperationsTest; // tests/tst_operations.cpp drives the window directly
     void applyTitleBarTheme();
     enum class SyncMode { None, AddRemote, Publish, Pull, Push, Fetch };
     enum class Operation { None, Merge, Rebase, CherryPick, Revert };
@@ -197,6 +198,7 @@ private:
     QPushButton *m_commitButton = nullptr;
     QCheckBox *m_amend = nullptr;
     QString m_amendLoadedMsg;
+    QHash<QString, QPair<QString, QString>> m_drafts; // repo -> unfinished commit summary/description
     QWidget *m_opBanner = nullptr;
     QLabel *m_opLabel = nullptr;
     QPushButton *m_opContinue = nullptr;

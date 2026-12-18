@@ -413,7 +413,7 @@ void MainWindow::setupActions()
         m_diff->setSplit(m_actSplitDiff->isChecked());
     });
     m_actSplitDiff->setCheckable(true);
-    m_actGroupFolders = make(tr("Group files by folder"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_F), [this] {
+    m_actGroupFolders = make(tr("Group files by folder"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_L), [this] {
         setGroupByFolder(m_actGroupFolders->isChecked());
     });
     m_actGroupFolders->setCheckable(true);
@@ -641,7 +641,7 @@ void MainWindow::setupUi()
     m_groupButton->setDefaultAction(m_actGroupFolders);
     m_groupButton->setToolButtonStyle(Qt::ToolButtonIconOnly);
     m_groupButton->setCursor(Qt::PointingHandCursor);
-    m_groupButton->setToolTip(tr("Group files by folder (Ctrl+Shift+F)"));
+    m_groupButton->setToolTip(tr("Group files by folder (Ctrl+Shift+L)"));
     hdr->addWidget(m_groupButton);
     cv->addWidget(hdrWidget);
 
@@ -772,7 +772,7 @@ void MainWindow::setupUi()
     m_commitGroupButton->setDefaultAction(m_actGroupFolders);
     m_commitGroupButton->setToolButtonStyle(Qt::ToolButtonIconOnly);
     m_commitGroupButton->setCursor(Qt::PointingHandCursor);
-    m_commitGroupButton->setToolTip(tr("Group files by folder (Ctrl+Shift+F)"));
+    m_commitGroupButton->setToolTip(tr("Group files by folder (Ctrl+Shift+L)"));
     fh->addWidget(m_commitGroupButton);
     fv->addWidget(filesHeader);
     fv->addWidget(m_commitFiles, 1);
@@ -1144,6 +1144,25 @@ void MainWindow::removeCurrentRepository()
 void MainWindow::openRepository(const QString &path)
 {
     ++m_refreshGen; // drop results of the previous repository
+    ++m_diffToken;  // ... and diffs still loading
+    // The commit message belongs to the repository it was written for: keep it as a draft.
+    if (!m_repo.isEmpty() && !m_amend->isChecked()) {
+        const QString summary = m_summary->text(), description = m_description->toPlainText();
+        if (summary.trimmed().isEmpty() && description.trimmed().isEmpty())
+            m_drafts.remove(m_repo);
+        else
+            m_drafts.insert(m_repo, {summary, description});
+    }
+    {
+        QSignalBlocker block(m_amend);
+        m_amend->setChecked(false);
+    }
+    m_amendLoadedMsg.clear();
+    const QPair<QString, QString> draft = m_drafts.value(path);
+    m_summary->setText(draft.first);
+    m_description->setPlainText(draft.second);
+    m_diffPath.clear();
+    m_diffRaw.clear();
     m_repo = path;
     m_gitDir.clear();
     m_excluded.clear();
@@ -1151,7 +1170,9 @@ void MainWindow::openRepository(const QString &path)
     m_collapsedChanges.clear();
     loadChangelists();
     m_changes.clear();
-    m_lastStatusRaw.clear();
+    // Never equal to real "git status -z" output (empty for a clean repository), so the first status
+    // of the new repository is always applied in full, counts and buttons included.
+    m_lastStatusRaw = QByteArray(1, '\0');
     m_commits.clear();
     m_historyKey.clear();
     m_selectedCommit.clear();
@@ -1160,6 +1181,9 @@ void MainWindow::openRepository(const QString &path)
     m_remotes.clear();
     m_hasUpstream = false;
     m_ahead = m_behind = 0;
+    m_operation = Operation::None; // detected again for the new repository
+    m_operationBranch.clear();
+    m_opBanner->hide();
     m_changesList->clear();
     m_historyList->clear();
     m_commitFiles->clear();
@@ -1168,6 +1192,8 @@ void MainWindow::openRepository(const QString &path)
     m_commitHeaderScroll->hide();
     m_branchButton->setTitle(QStringLiteral("—"));
     m_tabs->setTabText(0, tr("Changes"));
+    updateSelectAll(); // "N changed files" of the previous repository
+    updateCommitButton();
     updateRepoButton();
     updateEnabled();
     updateSyncButton();
@@ -2512,7 +2538,17 @@ void MainWindow::fetch()
 
 void MainWindow::pull()
 {
-    runOp(tr("Pulling"), m_repo, {QStringLiteral("pull"), QStringLiteral("--progress")});
+    // Without pull.rebase / pull.ff git refuses to pull into a branch that has its own new commits
+    // ("Need to specify how to reconcile divergent branches"). Then merge, like GitHub Desktop does;
+    // a configured preference is left to git.
+    const QString repo = m_repo;
+    m_git->run(repo, {QStringLiteral("config"), QStringLiteral("--get-regexp"), QStringLiteral("^pull\\.(rebase|ff)$")},
+               [this, repo](const GitResult &cfg) {
+                   QStringList args{QStringLiteral("pull"), QStringLiteral("--progress")};
+                   if (cfg.outText().trimmed().isEmpty())
+                       args << QStringLiteral("--no-rebase");
+                   runOp(tr("Pulling"), repo, args);
+               });
 }
 
 void MainWindow::push()
@@ -2625,9 +2661,21 @@ void MainWindow::runOp(const QString &label, const QString &workDir, const QStri
             m_statusLabel->setText(label + QStringLiteral(" — ") + tr("done"));
             if (onSuccess)
                 onSuccess();
+        } else if (const QString text = r.errorText(); text.contains(QLatin1String("CONFLICT"))) {
+            // A conflict is a normal stop, not a failure: show where to go on from.
+            m_statusLabel->setText(label + QStringLiteral(" — ") + tr("stopped on conflicts"));
+            m_tabs->setCurrentIndex(0);
+            QMessageBox box(QMessageBox::Information, tr("Conflicts"),
+                            tr("%1 stopped because some files conflict.\n\nThey are listed in Changes: right-click each one "
+                               "to keep a version or mark it resolved after editing, then use the banner above the list "
+                               "to continue or abort.").arg(label),
+                            QMessageBox::Ok, this);
+            box.setTextFormat(Qt::PlainText);
+            box.setDetailedText(text);
+            box.exec();
         } else {
             m_statusLabel->setText(label + QStringLiteral(" — ") + tr("failed"));
-            showError(label, r.errorText());
+            showError(label, text);
         }
         updateSyncButton();
         refresh();
