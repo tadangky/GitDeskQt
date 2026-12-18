@@ -92,7 +92,7 @@ protected:
     void scrollContentsBy(int dx, int dy) override;
 
 private:
-    enum Type : quint8 { Context, Added, Removed, Hunk, Meta, Plain, Filler };
+    enum Type : quint8 { Context, Added, Removed, Hunk, Meta, Plain, Filler, File };
     struct Side
     {
         QString text;

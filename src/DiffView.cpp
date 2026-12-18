@@ -16,6 +16,7 @@
 #include <QScrollBar>
 #include <QStackedWidget>
 #include <QTextBlock>
+#include <QTextLayout>
 #include <QToolButton>
 #include <QVBoxLayout>
 
@@ -110,6 +111,34 @@ QVector<DiffLineRole> displayRoles(QStringList &lines)
         i = j - 1;
     }
     return roles;
+}
+
+// File bar between the files of a multi-file diff: a raised band with rules above and below.
+QColor fileBarColor(const QPalette &pal)
+{
+    const QColor c = Theme::colors().raised;
+    return c.isValid() ? c : pal.color(QPalette::AlternateBase);
+}
+
+QColor fileBarRule(const QPalette &pal)
+{
+    const QColor c = Theme::colors().outline;
+    return c.isValid() ? c : pal.color(QPalette::Mid);
+}
+
+QFont fileBarFont(const QFont &base)
+{
+    QFont f = QApplication::font();
+    f.setBold(true);
+    f.setPointSizeF(qMax(base.pointSizeF(), f.pointSizeF()) + 1.5);
+    return f;
+}
+
+// Height of the empty first line of a file bar (the gap between files), 0 for the first file.
+qreal fileBarGap(const QTextBlock &b)
+{
+    const QTextLayout *l = b.layout();
+    return l && l->lineCount() > 1 ? l->lineAt(0).height() : 0;
 }
 
 QFont monoFont()
@@ -282,9 +311,17 @@ void UnifiedDiffView::classifyLines(const QVector<DiffLineRole> &roles)
             inHunk = false;
             QTextCursor cur(b);
             cur.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
-            QTextCharFormat bold;
-            bold.setFontWeight(QFont::Bold);
-            cur.mergeCharFormat(bold);
+            QTextCharFormat bar;
+            bar.setFont(fileBarFont(font()));
+            bar.setForeground(palette().color(QPalette::Text));
+            cur.mergeCharFormat(bar);
+            if (i > 0) {
+                // Gap above every file but the first: a soft line break inside the same block, so the
+                // block count (and the line indexes used for partial commits) stays the same.
+                // (QPlainTextEdit ignores block margins.)
+                QTextCursor start(b);
+                start.insertText(QString(QChar::LineSeparator), bar);
+            }
         } else if (isFileHeader(t)) {
             type = LtMeta;
             inHunk = false;
@@ -401,8 +438,17 @@ void UnifiedDiffView::paintGutter(QPaintEvent *e)
             p.fillRect(row, m_c.gutterRemoved);
         else if (type == LtHunk)
             p.fillRect(row, m_c.hunk);
-        else if (type == LtMeta || type == LtFile)
+        else if (type == LtMeta)
             p.fillRect(row, m_c.meta);
+        else if (type == LtFile) {
+            const int gap = int(fileBarGap(b));
+            p.fillRect(QRect(0, row.top(), w, gap), viewport()->palette().color(QPalette::Base)); // gap: no gutter
+            const QRect bar = row.adjusted(0, gap, 0, 0);
+            p.fillRect(bar, fileBarColor(palette()));
+            p.fillRect(QRect(0, bar.top(), w, 1), fileBarRule(palette()));
+            p.fillRect(QRect(0, bar.bottom(), w, 1), fileBarRule(palette()));
+            continue; // no line numbers on the file bar
+        }
         const int i = b.blockNumber();
         if (i < m_oldNo.size()) {
             p.setPen(m_c.number);
@@ -437,8 +483,15 @@ void UnifiedDiffView::paintEvent(QPaintEvent *e)
             case LtAdded: bg = &m_c.added; break;
             case LtRemoved: bg = &m_c.removed; break;
             case LtHunk: bg = &m_c.hunk; break;
-            case LtMeta:
-            case LtFile: bg = &m_c.meta; break;
+            case LtMeta: bg = &m_c.meta; break;
+            case LtFile: {
+                const qreal gap = fileBarGap(b); // the gap above stays plain background
+                const QRectF band(0, r.top() + gap, width, r.height() - gap);
+                p.fillRect(band, fileBarColor(palette()));
+                p.fillRect(QRectF(0, band.top(), width, 1), fileBarRule(palette()));
+                p.fillRect(QRectF(0, band.bottom() - 1, width, 1), fileBarRule(palette()));
+                continue;
+            }
             default: break;
             }
             if (bg)
@@ -550,7 +603,9 @@ void SplitDiffView::build(const QStringList &lines, const QVector<DiffLineRole> 
         if (role == DiffLineRole::FileTitle) {
             flush();
             inHunk = false;
-            pushSpan(t, Meta);
+            if (!m_rows.isEmpty())
+                pushSpan(QString(), Plain); // empty row: space between files
+            pushSpan(t, File);
         } else if (isFileHeader(t)) {
             flush();
             inHunk = false;
@@ -727,6 +782,22 @@ void SplitDiffView::paintEvent(QPaintEvent *e)
                 p.fillRect(r, m_c.hunk);
             else if (row.l.type == Meta)
                 p.fillRect(r, m_c.meta);
+            if (row.l.type == File) {
+                p.fillRect(r, fileBarColor(palette()));
+                p.fillRect(QRect(0, r.top(), w, 1), fileBarRule(palette()));
+                p.fillRect(QRect(0, r.bottom(), w, 1), fileBarRule(palette()));
+                if (sel)
+                    p.fillRect(r, m_c.selection);
+                p.save();
+                p.setClipRect(r);
+                QFont bar = QApplication::font(); // rows have a fixed height here: bold, not bigger
+                bar.setBold(true);
+                p.setFont(bar);
+                p.setPen(palette().color(QPalette::Text));
+                p.drawText(r.adjusted(12, 0, -12, 0), Qt::AlignVCenter | Qt::AlignLeft, row.l.text);
+                p.restore();
+                continue;
+            }
             if (sel)
                 p.fillRect(r, m_c.selection);
             if (!row.l.text.isEmpty()) {
