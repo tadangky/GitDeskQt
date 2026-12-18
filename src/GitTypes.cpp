@@ -1,5 +1,8 @@
 #include "GitTypes.h"
 
+#include <QRegularExpression>
+#include <QSet>
+
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QList>
@@ -66,6 +69,8 @@ QVector<CommitInfo> log(const QByteArray &raw)
         c.email = QString::fromUtf8(f[3]);
         c.date = QString::fromUtf8(f[4]);
         c.subject = QString::fromUtf8(f[5]);
+        if (f.size() > 6)
+            c.refs = QString::fromUtf8(f[6]).trimmed().split(QStringLiteral(", "), Qt::SkipEmptyParts);
         list.push_back(c);
     }
     return list;
@@ -88,5 +93,86 @@ QString relativeTime(const QString &isoDate)
         return tr("%1 days ago").arg(s / 86400);
     return dt.toLocalTime().toString(QStringLiteral("yyyy-MM-dd"));
 }
+
+// Builds a patch (against HEAD) that contains only the picked lines of a one-file `git diff HEAD` output.
+// Left-out removals become context, left-out additions are dropped; hunk headers are recomputed.
+QByteArray partialPatch(const QString &diff, const QSet<int> &excluded, QString *error)
+{
+    static const QRegularExpression hunkRe(QStringLiteral("^@@ -(\\d+)(?:,(\\d+))? \\+(\\d+)(?:,(\\d+))? @@(.*)$"));
+    const QStringList lines = diff.split(QLatin1Char('\n'));
+    QString out;
+    int i = 0;
+    for (; i < lines.size() && !lines[i].startsWith(QLatin1String("@@")); ++i)
+        if (!lines[i].isEmpty())
+            out += lines[i] + QLatin1Char('\n');
+    int delta = 0;
+    bool any = false;
+    while (i < lines.size()) {
+        const auto m = hunkRe.match(lines[i]);
+        if (!m.hasMatch()) {
+            ++i;
+            continue;
+        }
+        const int oldStart = m.captured(1).toInt();
+        ++i;
+        QString body;
+        int oldCount = 0, newCount = 0;
+        bool changed = false, lastKept = true;
+        bool lastWasKeptOld = false, oldLacksNewline = false;
+        for (; i < lines.size() && !lines[i].startsWith(QLatin1String("@@")) && !lines[i].startsWith(QLatin1String("diff ")); ++i) {
+            const QString &l = lines[i];
+            if (l.isEmpty())
+                continue; // only the trailing newline of the output
+            const QChar ch = l.at(0);
+            if (ch == QLatin1Char(' ')) {
+                body += l + QLatin1Char('\n');
+                ++oldCount;
+                ++newCount;
+                lastKept = true;
+                lastWasKeptOld = false;
+            } else if (ch == QLatin1Char('-')) {
+                lastWasKeptOld = excluded.contains(i);
+                if (lastWasKeptOld) {
+                    body += QLatin1Char(' ') + l.mid(1) + QLatin1Char('\n');
+                    ++newCount;
+                } else {
+                    body += l + QLatin1Char('\n');
+                    changed = true;
+                }
+                ++oldCount;
+                lastKept = true;
+            } else if (ch == QLatin1Char('+')) {
+                lastKept = !excluded.contains(i);
+                lastWasKeptOld = false;
+                if (lastKept) {
+                    if (oldLacksNewline) {
+                        // The kept last line has no newline, so nothing can follow it.
+                        if (error)
+                            *error = QCoreApplication::translate(
+                                "GitParse", "These lines touch the end of a file that has no final newline. "
+                                            "Pick the whole hunk there (or none of it).");
+                        return QByteArray();
+                    }
+                    body += l + QLatin1Char('\n');
+                    ++newCount;
+                    changed = true;
+                }
+            } else if (ch == QLatin1Char('\\')) {
+                if (lastWasKeptOld)
+                    oldLacksNewline = true;
+                if (lastKept)
+                    body += l + QLatin1Char('\n');
+            }
+        }
+        if (!changed)
+            continue; // nothing picked in this hunk
+        any = true;
+        out += QStringLiteral("@@ -%1,%2 +%3,%4 @@\n").arg(oldStart).arg(oldCount).arg(qMax(0, oldStart + delta)).arg(newCount);
+        out += body;
+        delta += newCount - oldCount;
+    }
+    return any ? out.toUtf8() : QByteArray();
+}
+
 
 } // namespace GitParse

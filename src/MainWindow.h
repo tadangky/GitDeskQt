@@ -4,10 +4,14 @@
 #include "Theme.h"
 
 #include <QElapsedTimer>
+#include <QHash>
 #include <QMainWindow>
 #include <QSet>
 #include <QStringList>
 #include <functional>
+#include <memory>
+
+class QTemporaryFile;
 
 class QAction;
 class QCheckBox;
@@ -42,6 +46,8 @@ protected:
 private:
     void applyTitleBarTheme();
     enum class SyncMode { None, AddRemote, Publish, Pull, Push, Fetch };
+    enum class Operation { None, Merge, Rebase, CherryPick, Revert };
+    enum class ConflictResolution { Ours, Theirs, MarkResolved };
 
     // setup
     void setupActions();
@@ -108,6 +114,33 @@ private:
     void stashPop();
     void openInFileManager(const QString &path = {});
     void openFile(const QString &path);
+
+    // advanced operations (MainWindowOps.cpp)
+    void detectOperation();
+    int conflictCount() const;
+    void updateOperationBanner();
+    QString operationGitName() const;
+    void continueOperation();
+    void abortOperation();
+    void skipOperation();
+    QString sideLabel(bool ours) const;
+    void resolveConflict(const QString &path, ConflictResolution how);
+    void onAmendToggled(bool on);
+    void undoLastCommit();
+    void createTag(const QString &sha);
+    void pushTag(const QString &tag);
+    void deleteTag(const QString &tag);
+    void chooseRef(const QString &title, const QString &label, std::function<void(QString)> onChosen);
+    void cherryPickFromBranch();
+    void rebaseOnto();
+    void forcePush();
+
+    // partial commits (line picking in the diff)
+    bool canPickLines(const FileChange &c) const;
+    void onExcludedLinesChanged(const QSet<int> &lines);
+    void refreshCheckState(const QString &path);
+    void commitPartial(std::shared_ptr<QTemporaryFile> msgFile, bool amend, const QStringList &fullPaths,
+                       const QStringList &partialPaths, std::function<void(bool)> finish);
     void openTerminal();
 
     void runOp(const QString &label, const QString &workDir, const QStringList &args,
@@ -139,6 +172,13 @@ private:
     QLineEdit *m_summary = nullptr;
     QPlainTextEdit *m_description = nullptr;
     QPushButton *m_commitButton = nullptr;
+    QCheckBox *m_amend = nullptr;
+    QString m_amendLoadedMsg;
+    QWidget *m_opBanner = nullptr;
+    QLabel *m_opLabel = nullptr;
+    QPushButton *m_opContinue = nullptr;
+    QPushButton *m_opSkip = nullptr;
+    QPushButton *m_opAbort = nullptr;
     QSplitter *m_historySplitter = nullptr;
     QListWidget *m_historyList = nullptr;
     QListWidget *m_commitFiles = nullptr;
@@ -179,6 +219,11 @@ private:
     QAction *m_actPublishHosted = nullptr;
     QAction *m_actOpenRemote = nullptr;
     QAction *m_actCreatePR = nullptr;
+    QAction *m_actUndoCommit = nullptr;
+    QAction *m_actCherryPick = nullptr;
+    QAction *m_actRebase = nullptr;
+    QAction *m_actForcePush = nullptr;
+    QAction *m_actPushTags = nullptr;
     QAction *m_actRepoConfig = nullptr;
     QAction *m_actOpenSettingsDir = nullptr;
 
@@ -200,6 +245,16 @@ private:
     QString m_historyKey;
     QString m_selectedCommit;
     SyncMode m_syncMode = SyncMode::None;
+    Operation m_operation = Operation::None;
+    QString m_operationBranch;
+    struct PartialSelection
+    {
+        QString diff;          // the diff the line indexes refer to
+        QSet<int> excluded;    // diff lines left out of the commit
+    };
+    QHash<QString, PartialSelection> m_partial;
+    QString m_diffPath;        // file whose working-copy diff is shown (Changes tab)
+    QString m_diffRaw;
     int m_opsRunning = 0;
     int m_refreshGen = 0;
     quint64 m_diffToken = 0;

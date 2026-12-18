@@ -8,6 +8,7 @@
 #include <QEvent>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QMouseEvent>
 #include <QMenu>
 #include <QPainter>
 #include <QRegularExpression>
@@ -91,6 +92,11 @@ public:
 
 protected:
     void paintEvent(QPaintEvent *e) override { m_view->paintGutter(e); }
+    void mousePressEvent(QMouseEvent *e) override
+    {
+        if (e->button() == Qt::LeftButton)
+            m_view->gutterPressed(e->position().toPoint().y());
+    }
 
 private:
     UnifiedDiffView *m_view;
@@ -255,6 +261,31 @@ void UnifiedDiffView::changeEvent(QEvent *e)
     QPlainTextEdit::changeEvent(e);
 }
 
+void UnifiedDiffView::updateGutterCursor()
+{
+    m_gutter->setCursor(selectable ? Qt::PointingHandCursor : Qt::ArrowCursor);
+    m_gutter->update();
+    viewport()->update();
+}
+
+void UnifiedDiffView::gutterPressed(int y)
+{
+    if (!selectable || !onLineClicked)
+        return;
+    const QPointF off = contentOffset();
+    for (QTextBlock b = firstVisibleBlock(); b.isValid(); b = b.next()) {
+        const QRectF r = blockBoundingGeometry(b).translated(off);
+        if (r.top() > y)
+            break;
+        if (y < r.bottom()) {
+            const int type = b.userState();
+            if (type == LtAdded || type == LtRemoved || type == LtHunk)
+                onLineClicked(b.blockNumber());
+            return;
+        }
+    }
+}
+
 void UnifiedDiffView::paintGutter(QPaintEvent *e)
 {
     QPainter p(m_gutter);
@@ -269,7 +300,10 @@ void UnifiedDiffView::paintGutter(QPaintEvent *e)
             break;
         const int type = b.userState();
         const QRect row(0, int(r.top()), w, int(r.height()));
-        if (type == LtAdded)
+        const bool out = excluded && excluded->contains(b.blockNumber());
+        if (out && (type == LtAdded || type == LtRemoved)) {
+            // left out of the commit: neutral gutter, no check bar
+        } else if (type == LtAdded)
             p.fillRect(row, m_c.gutterAdded);
         else if (type == LtRemoved)
             p.fillRect(row, m_c.gutterRemoved);
@@ -285,6 +319,8 @@ void UnifiedDiffView::paintGutter(QPaintEvent *e)
             if (m_newNo[i])
                 p.drawText(QRect(half, row.top(), half - 6, row.height()), Qt::AlignRight | Qt::AlignVCenter, QString::number(m_newNo[i]));
         }
+        if (selectable && !out && (type == LtAdded || type == LtRemoved))
+            p.fillRect(QRect(0, row.top(), 3, row.height()), m_c.selection.rgb()); // "will be committed" bar
     }
     p.fillRect(QRect(w - 1, e->rect().top(), 1, e->rect().height()), m_c.border);
 }
@@ -301,6 +337,8 @@ void UnifiedDiffView::paintEvent(QPaintEvent *e)
             if (r.top() > bottom)
                 break;
             const QColor *bg = nullptr;
+            if (excluded && excluded->contains(b.blockNumber()) && (b.userState() == LtAdded || b.userState() == LtRemoved))
+                continue; // left out of the commit: shown like unchanged text
             switch (b.userState()) {
             case LtAdded: bg = &m_c.added; break;
             case LtRemoved: bg = &m_c.removed; break;
@@ -359,11 +397,13 @@ void SplitDiffView::build(const QString &text)
     bool inHunk = false;
 
     auto noteWidth = [this](const QString &s) { m_maxChars = qMax(m_maxChars, int(s.size())); };
+    int lineNo = -1; // index of the current line in the diff text
     auto pushSpan = [&](const QString &t, Type type) {
         Row row;
         row.span = true;
         row.l.text = expandTabs(t);
         row.l.type = type;
+        row.l.src = lineNo;
         noteWidth(row.l.text);
         m_rows.append(row);
     };
@@ -406,6 +446,7 @@ void SplitDiffView::build(const QString &text)
     const QStringList lines = text.split(QLatin1Char('\n'));
     m_rows.reserve(lines.size());
     for (const QString &t : lines) {
+        ++lineNo;
         if (isFileHeader(t)) {
             flush();
             inHunk = false;
@@ -426,6 +467,7 @@ void SplitDiffView::build(const QString &text)
             s.text = expandTabs(t.mid(1));
             s.no = oldNo++;
             s.type = Removed;
+            s.src = lineNo;
             noteWidth(s.text);
             dels.append(s);
         } else if (inHunk && t.startsWith(QLatin1Char('+'))) {
@@ -433,6 +475,7 @@ void SplitDiffView::build(const QString &text)
             s.text = expandTabs(t.mid(1));
             s.no = newNo++;
             s.type = Added;
+            s.src = lineNo;
             noteWidth(s.text);
             adds.append(s);
         } else if (inHunk && t.startsWith(QLatin1Char('\\'))) {
@@ -502,7 +545,8 @@ void SplitDiffView::paintSide(QPainter &p, const Side &s, int x, int w, int y, i
     const int nw = numberWidth();
     const QRect gutter(x, y, nw, rh);
     const QRect textRect(x + nw, y, w - nw, rh);
-    switch (s.type) {
+    const bool out = excluded && s.src >= 0 && excluded->contains(s.src) && (s.type == Added || s.type == Removed);
+    switch (out ? Context : s.type) {
     case Added:
         p.fillRect(gutter, m_c.gutterAdded);
         p.fillRect(textRect, m_c.added);
@@ -533,13 +577,15 @@ void SplitDiffView::paintSide(QPainter &p, const Side &s, int x, int w, int y, i
         p.setPen(m_c.number);
         p.drawText(QRect(x, y, nw - 8, rh), Qt::AlignRight | Qt::AlignVCenter, QString::number(s.no));
     }
+    if (selectable && !out && (s.type == Added || s.type == Removed))
+        p.fillRect(QRect(x, y, 3, rh), m_c.selection.rgb()); // "will be committed" bar
     if (s.text.isEmpty())
         return;
 
     p.save();
     p.setClipRect(textRect.adjusted(1, 0, 0, 0));
     const int x0 = x + nw + 8 - horizontalScrollBar()->value();
-    if (s.hlStart >= 0) {
+    if (s.hlStart >= 0 && !out) {
         const int hx = x0 + fm.horizontalAdvance(s.text.left(s.hlStart));
         const int hw = fm.horizontalAdvance(s.text.mid(s.hlStart, s.hlLen));
         p.fillRect(QRect(hx, y + 1, hw, rh - 2), s.type == Added ? m_c.addedStrong : m_c.removedStrong);
@@ -620,6 +666,22 @@ void SplitDiffView::scrollContentsBy(int, int)
 
 void SplitDiffView::mousePressEvent(QMouseEvent *e)
 {
+    if (e->button() == Qt::LeftButton && !m_rows.isEmpty() && selectable && onLineClicked) {
+        const QPoint pos = e->position().toPoint();
+        const int row = rowAt(pos.y());
+        const int side = sideAt(pos.x());
+        const int x0 = side == 0 ? 0 : viewport()->width() / 2;
+        const Row &r = m_rows[row];
+        if (r.span && r.l.type == Hunk && r.l.src >= 0 && pos.x() < numberWidth() + 8) {
+            onLineClicked(r.l.src);
+            return;
+        }
+        const Side &s = side == 0 ? r.l : r.r;
+        if (!r.span && pos.x() >= x0 && pos.x() < x0 + numberWidth() && s.src >= 0 && (s.type == Added || s.type == Removed)) {
+            onLineClicked(s.src);
+            return;
+        }
+    }
     if (e->button() == Qt::LeftButton && !m_rows.isEmpty()) {
         const int row = rowAt(e->position().toPoint().y());
         const int side = sideAt(e->position().toPoint().x());
@@ -773,12 +835,78 @@ DiffView::DiffView(QWidget *parent)
     m_stack->addWidget(msgPage);
     v->addWidget(m_stack, 1);
 
+    auto clicked = [this](int line) { toggleLine(line); };
+    m_unified->onLineClicked = clicked;
+    m_splitView->onLineClicked = clicked;
+    m_unified->excluded = &m_excludedLines;
+    m_splitView->excluded = &m_excludedLines;
+
     setMessage(QString());
+}
+
+void DiffView::setLineSelectable(bool on)
+{
+    if (on == m_selectable)
+        return;
+    m_selectable = on;
+    m_unified->selectable = on;
+    m_splitView->selectable = on;
+    m_unified->updateGutterCursor();
+    updateStats();
+    repaintViews();
+}
+
+void DiffView::setExcludedLines(const QSet<int> &lines)
+{
+    if (lines == m_excludedLines)
+        return;
+    m_excludedLines = lines;
+    repaintViews();
+}
+
+void DiffView::repaintViews()
+{
+    m_unified->updateGutterCursor();
+    m_splitView->viewport()->update();
+}
+
+void DiffView::toggleLine(int line)
+{
+    if (!m_selectable || line < 0 || line >= m_lines.size())
+        return;
+    auto isChange = [this](int i) {
+        const QString &t = m_lines[i];
+        return (t.startsWith(QLatin1Char('+')) || t.startsWith(QLatin1Char('-'))) && !t.startsWith(QLatin1String("+++ "))
+               && !t.startsWith(QLatin1String("--- "));
+    };
+    QList<int> targets;
+    if (m_lines[line].startsWith(QLatin1String("@@"))) {
+        for (int i = line + 1; i < m_lines.size() && !m_lines[i].startsWith(QLatin1String("@@")) && !isFileHeader(m_lines[i]); ++i)
+            if (isChange(i))
+                targets << i;
+    } else if (isChange(line)) {
+        targets << line;
+    }
+    if (targets.isEmpty())
+        return;
+    // A hunk click includes the whole hunk if any of it was left out, otherwise leaves it all out.
+    bool anyOut = false;
+    for (int i : std::as_const(targets))
+        anyOut = anyOut || m_excludedLines.contains(i);
+    for (int i : std::as_const(targets)) {
+        if (anyOut)
+            m_excludedLines.remove(i);
+        else
+            m_excludedLines.insert(i);
+    }
+    repaintViews();
+    emit excludedLinesChanged(m_excludedLines);
 }
 
 void DiffView::setMessage(const QString &message)
 {
     m_text.clear();
+    m_lines.clear();
     m_hasDiff = false;
     m_unified->clearDiff();
     m_splitView->clearDiff();
@@ -796,6 +924,7 @@ void DiffView::setDiff(QString text, bool keepScroll)
     if (m_hasDiff && text == m_text)
         return; // unchanged: avoid flicker and keep the scroll position
     m_text = text;
+    m_lines = text.size() > kMaxDiffChars ? QStringList() : text.split(QLatin1Char('\n'));
     m_hasDiff = true;
     showCurrent(keepScroll);
 }
@@ -856,12 +985,17 @@ void DiffView::changeEvent(QEvent *e)
 void DiffView::updateStats()
 {
     const ThemeColors &c = Theme::colors();
-    m_stats->setText(m_added || m_removed
-                         ? QStringLiteral("<span style='color:%1;font-weight:600'>+%2</span>&nbsp;&nbsp;"
-                                          "<span style='color:%3;font-weight:600'>&minus;%4</span>")
-                               .arg(orFallback(c.success, QColor(46, 160, 67)).name())
-                               .arg(m_added)
-                               .arg(orFallback(c.danger, QColor(248, 81, 73)).name())
-                               .arg(m_removed)
-                         : QString());
+    QString html;
+    if (m_added || m_removed)
+        html = QStringLiteral("<span style='color:%1;font-weight:600'>+%2</span>&nbsp;&nbsp;"
+                              "<span style='color:%3;font-weight:600'>&minus;%4</span>")
+                   .arg(orFallback(c.success, QColor(46, 160, 67)).name())
+                   .arg(m_added)
+                   .arg(orFallback(c.danger, QColor(248, 81, 73)).name())
+                   .arg(m_removed);
+    if (m_selectable && m_hasDiff)
+        html += QStringLiteral("&nbsp;&nbsp;&nbsp;<span style='color:%1'>%2</span>")
+                    .arg(orFallback(c.muted, QColor(Qt::gray)).name(),
+                         tr("Click a line number (or a hunk header) to leave it out of the commit"));
+    m_stats->setText(html);
 }

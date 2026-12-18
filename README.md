@@ -55,6 +55,16 @@ automatically on the first `build.bat`.
   Split view pairs removed and added lines and highlights the part of the line that changed.
   The diff pane shows old and new line numbers and +/− counts.
 - Branches: switch, create, delete, merge, check out a remote branch; stash / pop
+- **Commit only some lines**: click a line number (or a hunk header) in the diff to leave it out of the commit;
+  the file then shows a partial checkbox. Works in both unified and split view, for modified files.
+- **Amend** the last commit (checkbox above the Commit button, or History → right-click the top commit) and
+  **undo** the last commit (its changes and message come back); both warn if the commit was already pushed
+- **Tags**: create (lightweight or annotated) from History, shown as chips; push or delete them; push all tags
+- **Cherry-pick** commits from another branch (Branch → Cherry-pick from branch…, pick commits in a list)
+- **Rebase** the current branch onto another (Branch → Rebase current branch onto…) and **force push with lease**
+- **Conflicts**: while a merge, rebase, cherry-pick or revert is in progress a banner shows the state with
+  Continue / Skip / Abort; a conflicted file is shown with both sides (side by side in split view) and can be
+  resolved from its context menu: take my version, take the incoming version, or mark as resolved after editing
 - Light, dark or system theme (View → Theme); the Windows title bar follows the theme
 - Refreshes automatically when the window regains focus (F5 to refresh manually)
 - **GitHub / GitLab accounts** (File → Accounts…), including self-hosted GitHub Enterprise / GitLab,
@@ -79,7 +89,8 @@ File → Open app settings folder opens it. Set `GITDESK_CONFIG_DIR` to use anot
 
 - Pull / merge requests are created and reviewed in the browser; there is no in-app PR list yet.
 - Hosts without a connected account use git's own credential helper (Git Credential Manager, an SSH key, …).
-- No line/hunk staging, conflict-resolution UI, rebase, cherry-pick, amend or tags yet.
+- No interactive rebase (squash / reorder / edit) and no built-in three-way merge editor.
+- Line picking works for modified files only (not new, deleted or renamed files) and not during a merge.
 - No syntax highlighting or image diffs.
 
 ## Security notes
@@ -107,4 +118,5 @@ File → Open app settings folder opens it. Set `GITDESK_CONFIG_DIR` to use anot
 | `src/Hosting.*` | Accounts (QtKeychain), GitHub / GitLab REST calls, askpass helper |
 | `src/HostingDialogs.*` | Accounts, repository picker, publish dialogs |
 | `src/MainWindow.*` | Main window and workflows |
+| `src/MainWindowOps.cpp` | Amend / undo, tags, cherry-pick, rebase, conflicts, partial commits |
 | `packaging/linux/` | `.desktop` file for the Linux application menu |

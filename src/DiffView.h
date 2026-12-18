@@ -3,8 +3,10 @@
 #include <QAbstractScrollArea>
 #include <QColor>
 #include <QPlainTextEdit>
+#include <QSet>
 #include <QVector>
 #include <QWidget>
+#include <functional>
 
 class QLabel;
 class QStackedWidget;
@@ -33,6 +35,13 @@ public:
 
     int gutterWidth() const;
     void paintGutter(QPaintEvent *e);
+    void gutterPressed(int y);
+    void updateGutterCursor();
+
+    // Line picking for partial commits: lines of the diff text (by index) that are left out.
+    const QSet<int> *excluded = nullptr;
+    bool selectable = false;
+    std::function<void(int)> onLineClicked;
 
 protected:
     void paintEvent(QPaintEvent *e) override;
@@ -62,6 +71,10 @@ public:
     void clearDiff();
     void copySelection() const;
 
+    const QSet<int> *excluded = nullptr;
+    bool selectable = false;
+    std::function<void(int)> onLineClicked;
+
 protected:
     void paintEvent(QPaintEvent *e) override;
     void resizeEvent(QResizeEvent *e) override;
@@ -81,6 +94,7 @@ private:
         int no = 0;          // line number, 0 = none
         int hlStart = -1;    // changed-word highlight (character range)
         int hlLen = 0;
+        int src = -1;        // index of the line in the diff text
         Type type = Filler;
     };
     struct Row
@@ -120,8 +134,15 @@ public:
     bool isSplit() const { return m_split; }
     void setSplit(bool split);
 
+    // Partial commits: when enabled, clicking a changed line's number (or a hunk header) toggles
+    // whether it is committed. Indexes are lines of the text given to setDiff().
+    void setLineSelectable(bool on);
+    void setExcludedLines(const QSet<int> &lines);
+    QSet<int> excludedLines() const { return m_excludedLines; }
+
 signals:
     void splitChanged(bool split);
+    void excludedLinesChanged(const QSet<int> &lines);
 
 protected:
     void changeEvent(QEvent *e) override;
@@ -129,6 +150,8 @@ protected:
 private:
     void showCurrent(bool keepScroll);
     void updateStats();
+    void toggleLine(int line);
+    void repaintViews();
 
     QWidget *m_header = nullptr;
     QLabel *m_stats = nullptr;
@@ -143,4 +166,7 @@ private:
     bool m_split = false;
     int m_added = 0;
     int m_removed = 0;
+    QStringList m_lines;
+    QSet<int> m_excludedLines;
+    bool m_selectable = false;
 };

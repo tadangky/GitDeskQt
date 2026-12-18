@@ -1,6 +1,8 @@
 #pragma once
 
 #include <QString>
+#include <QSet>
+#include <QStringList>
 #include <QVector>
 
 // One entry of `git status --porcelain=v1` (x = index, y = worktree),
@@ -30,6 +32,7 @@ struct CommitInfo
     QString email;
     QString date; // ISO 8601
     QString subject;
+    QStringList refs; // decorations: "HEAD -> main", "tag: v1.0", "origin/main"
 };
 
 namespace GitParse {
@@ -37,4 +40,6 @@ QVector<FileChange> status(const QByteArray &raw);     // status --porcelain=v1 
 QVector<FileChange> nameStatus(const QByteArray &raw); // --name-status -z
 QVector<CommitInfo> log(const QByteArray &raw);        // see MainWindow::loadHistory format
 QString relativeTime(const QString &isoDate);
+// Patch with only the picked lines of a one-file `git diff HEAD` (line indexes in `excluded` are left out).
+QByteArray partialPatch(const QString &diff, const QSet<int> &excluded, QString *error = nullptr);
 } // namespace GitParse

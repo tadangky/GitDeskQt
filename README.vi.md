@@ -54,6 +54,16 @@ khi đó cần thêm `pkg-config` và libsecret (`libsecret-1-dev`). Trên Windo
   hoặc Ctrl+Shift+D. Chế độ Split ghép cặp dòng bị xóa với dòng được thêm và tô đậm phần thay đổi
   trong dòng. Khung diff có số dòng cũ/mới và tổng số dòng +/−.
 - Branch: chuyển, tạo, xóa, merge, checkout branch remote; stash / pop
+- **Commit từng dòng**: bấm vào số dòng (hoặc dòng tiêu đề hunk) trong diff để bỏ dòng đó ra khỏi commit; file
+  khi đó có checkbox "một phần". Dùng được ở cả chế độ unified và split, cho file bị sửa.
+- **Amend** commit cuối (ô tick phía trên nút Commit, hoặc History → chuột phải commit trên cùng) và **undo**
+  commit cuối (thay đổi và message quay lại ô commit); cả hai đều cảnh báo nếu commit đã được push
+- **Tag**: tạo tag (thường hoặc có chú thích) từ History, hiện thành nhãn; push hoặc xóa tag; push tất cả tag
+- **Cherry-pick** commit từ branch khác (Branch → Cherry-pick from branch…, tick chọn commit trong danh sách)
+- **Rebase** branch hiện tại lên branch khác (Branch → Rebase current branch onto…) và **force push with lease**
+- **Conflict**: khi đang merge, rebase, cherry-pick hoặc revert, một banner hiện trạng thái với các nút
+  Continue / Skip / Abort; file bị conflict hiển thị cả hai phía (song song ở chế độ split) và giải quyết bằng
+  menu chuột phải: lấy bản của tôi, lấy bản đến, hoặc đánh dấu đã xử lý sau khi tự sửa
 - Theme Sáng / Tối / Theo hệ thống (View → Theme), thanh tiêu đề Windows đổi màu theo
 - **Tài khoản GitHub / GitLab** (File → Accounts…), kể cả GitHub Enterprise / GitLab tự host, kết nối bằng
   personal access token. Token chỉ được lưu trong kho mật khẩu của hệ điều hành (Windows Credential Manager,
@@ -77,7 +87,8 @@ File → Open app settings folder mở thư mục này. Đặt biến môi trư�
 
 - Pull / merge request được tạo và review trên trình duyệt; chưa có danh sách PR trong app.
 - Host chưa kết nối tài khoản thì dùng credential helper của git (Git Credential Manager, SSH key…).
-- Chưa có stage từng dòng/hunk, giao diện giải quyết conflict, rebase, cherry-pick, amend, tag.
+- Chưa có interactive rebase (squash / đổi thứ tự / sửa commit) và chưa có trình merge ba chiều dựng sẵn.
+- Chọn từng dòng chỉ dùng cho file bị sửa (không áp dụng cho file mới, file bị xóa, file đổi tên) và không dùng khi đang merge.
 - Chưa có tô màu cú pháp và diff ảnh.
 
 ## Ghi chú bảo mật
@@ -105,4 +116,5 @@ File → Open app settings folder mở thư mục này. Đặt biến môi trư�
 | `src/Hosting.*` | Tài khoản (QtKeychain), gọi API GitHub / GitLab, askpass |
 | `src/HostingDialogs.*` | Hộp thoại tài khoản, chọn repo, publish |
 | `src/MainWindow.*` | Giao diện chính và luồng thao tác |
+| `src/MainWindowOps.cpp` | Amend / undo, tag, cherry-pick, rebase, conflict, commit từng dòng |
 | `packaging/linux/` | File `.desktop` cho menu ứng dụng Linux |

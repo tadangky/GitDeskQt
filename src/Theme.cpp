@@ -92,6 +92,7 @@ QListWidget::item:selected { background: @selection@; color: @text@; }
 QListWidget::item:hover:!selected { background: @hover@; }
 
 #changesHeader { background: @header@; border-bottom: 1px solid @border@; }
+#opBanner { background: @header@; border-bottom: 1px solid @border@; border-left: 3px solid @warning@; }
 #commitPanel { background: @header@; border-top: 1px solid @border@; }
 #sectionLabel { color: @muted@; font-weight: 600; }
 
@@ -142,7 +143,7 @@ QCheckBox::indicator, QListWidget::indicator { width: 15px; height: 15px; border
 QCheckBox::indicator:hover, QListWidget::indicator:hover { border-color: @accent@; }
 QCheckBox::indicator:checked, QListWidget::indicator:checked { background: @accent@; border-color: @accent@;
     image: url(:/ui/check.png); }
-QCheckBox::indicator:indeterminate { background: @accent@; border-color: @accent@; image: url(:/ui/partial.png); }
+QCheckBox::indicator:indeterminate, QListWidget::indicator:indeterminate { background: @accent@; border-color: @accent@; image: url(:/ui/partial.png); }
 QCheckBox::indicator:disabled { border-color: @border@; background: @header@; }
 
 QToolTip { background: @panel@; color: @text@; border: 1px solid @border@; padding: 5px; }
@@ -156,7 +157,7 @@ PopupList QListWidget::item { padding: 7px 10px; border-radius: 5px; }
         {"@window@", c.window}, {"@panel@", c.panel}, {"@header@", c.header}, {"@border@", c.border},
         {"@text@", c.text}, {"@muted@", c.muted}, {"@accent@", c.accent}, {"@accentHover@", c.accentHover},
         {"@accentText@", c.accentText}, {"@selection@", c.selection}, {"@hover@", c.hover},
-        {"@input@", c.input}, {"@scroll@", c.scroll},
+        {"@input@", c.input}, {"@scroll@", c.scroll}, {"@warning@", c.warning},
     };
     for (const auto &t : tokens)
         s.replace(QLatin1String(t.first), t.second.name());

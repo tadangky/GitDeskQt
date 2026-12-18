@@ -78,7 +78,7 @@ private:
 class CommitDelegate : public QStyledItemDelegate
 {
 public:
-    enum Roles { ShaRole = Qt::UserRole, AuthorRole = Qt::UserRole + 2, TimeRole, ShortShaRole };
+    enum Roles { ShaRole = Qt::UserRole, AuthorRole = Qt::UserRole + 2, TimeRole, ShortShaRole, RefsRole = Qt::UserRole + 8 };
     using QStyledItemDelegate::QStyledItemDelegate;
     void paint(QPainter *p, const QStyleOptionViewItem &opt, const QModelIndex &idx) const override;
     QSize sizeHint(const QStyleOptionViewItem &opt, const QModelIndex &idx) const override;

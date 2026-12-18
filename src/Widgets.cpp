@@ -285,10 +285,37 @@ void CommitDelegate::paint(QPainter *p, const QStyleOptionViewItem &opt, const Q
     p->drawText(QRect(r.left() + pad, top, textW, fmSub.height()), Qt::AlignLeft | Qt::AlignVCenter,
                 fmSub.elidedText(subject, Qt::ElideRight, textW));
 
+    // Branch / tag chips, right-aligned on the second line.
+    const QStringList refs = idx.data(RefsRole).toStringList();
+    int chipsLeft = r.right() - pad;
+    const int line2 = top + fmSub.height() + 3;
+    p->setFont(metaFont);
+    for (auto it = refs.crbegin(); it != refs.crend(); ++it) {
+        QString ref = *it;
+        const bool isTag = ref.startsWith(QLatin1String("tag: "));
+        if (isTag)
+            ref = ref.mid(5);
+        ref.remove(QStringLiteral("HEAD -> "));
+        if (ref == QLatin1String("HEAD"))
+            continue;
+        const int w = qMin(fmMeta.horizontalAdvance(ref) + 12, 160);
+        if (chipsLeft - w < r.left() + pad + 80)
+            break;
+        const QRect refChip(chipsLeft - w, line2, w, fmMeta.height());
+        QColor bg = isTag ? c.warning : c.accent;
+        bg.setAlpha(c.dark ? 60 : 40);
+        p->setPen(Qt::NoPen);
+        p->setBrush(bg);
+        p->drawRoundedRect(refChip, 4, 4);
+        p->setPen(isTag ? c.warning : c.accent);
+        p->drawText(refChip, Qt::AlignCenter, fmMeta.elidedText(ref, Qt::ElideMiddle, w - 8));
+        chipsLeft = refChip.left() - 4;
+    }
+
     p->setFont(metaFont);
     p->setPen(c.muted);
     const QString meta = author + QStringLiteral("  \u2022  ") + time;
-    const int metaW = r.width() - 2 * pad;
+    const int metaW = chipsLeft - r.left() - pad - 4;
     p->drawText(QRect(r.left() + pad, top + fmSub.height() + 3, metaW, fmMeta.height()), Qt::AlignLeft | Qt::AlignVCenter,
                 fmMeta.elidedText(meta, Qt::ElideRight, metaW));
     p->restore();

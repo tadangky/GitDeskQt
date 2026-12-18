@@ -60,6 +60,7 @@ qt_add_executable(GitDeskQt
     src/HostingDialogs.cpp
     src/MainWindow.h
     src/MainWindow.cpp
+    src/MainWindowOps.cpp
     src/Theme.h
     src/Theme.cpp
     src/Icons.h

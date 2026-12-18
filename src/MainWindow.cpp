@@ -98,6 +98,51 @@ bool optionLike(const QString &name)
     return name.startsWith(QLatin1Char('-'));
 }
 
+// Shows a conflicted file as a diff: the "ours" side of each conflict as removed (red) lines,
+// the "theirs" side as added (green) lines, so the split view puts the two versions side by side.
+QString conflictAsDiff(const QString &absPath, const QString &relPath, bool rebase)
+{
+    QFile f(absPath);
+    if (!f.exists())
+        return QObject::tr("diff --cc %1\n\n(the file was deleted on one side; right-click it to choose a version)").arg(relPath);
+    if (!f.open(QIODevice::ReadOnly))
+        return QObject::tr("diff --cc %1\n\n(cannot read file)").arg(relPath);
+    if (f.size() > kMaxUntrackedPreview)
+        return QObject::tr("diff --cc %1\n\n(file too large to preview)").arg(relPath);
+    QString text = QString::fromUtf8(f.readAll());
+    text.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    QStringList lines = text.split(QLatin1Char('\n'));
+    if (!lines.isEmpty() && lines.last().isEmpty())
+        lines.removeLast();
+    enum { Normal, Ours, Base, Theirs } state = Normal;
+    QString body;
+    int oldCount = 0, newCount = 0;
+    for (const QString &l : std::as_const(lines)) {
+        QChar prefix = QLatin1Char(' ');
+        if (l.startsWith(QLatin1String("<<<<<<<"))) {
+            state = Ours;
+        } else if (l.startsWith(QLatin1String("|||||||")) && state == Ours) {
+            state = Base;
+        } else if (l.startsWith(QLatin1String("=======")) && state != Normal) {
+            state = Theirs;
+        } else if (l.startsWith(QLatin1String(">>>>>>>")) && state == Theirs) {
+            state = Normal;
+        } else if (state == Ours) {
+            prefix = QLatin1Char('-');
+        } else if (state == Theirs) {
+            prefix = QLatin1Char('+');
+        }
+        if (prefix != QLatin1Char('+'))
+            ++oldCount;
+        if (prefix != QLatin1Char('-'))
+            ++newCount;
+        body += prefix + l + QLatin1Char('\n');
+    }
+    const QString legend = rebase ? QObject::tr("red = upstream (ours), green = commit being applied (theirs)")
+                                  : QObject::tr("red = current branch (ours), green = incoming (theirs)");
+    return QStringLiteral("diff --cc %1\n@@ -1,%2 +1,%3 @@ conflict: %4\n").arg(relPath).arg(oldCount).arg(newCount).arg(legend) + body;
+}
+
 QString fileManagerName()
 {
 #if defined(Q_OS_WIN)
@@ -185,6 +230,14 @@ void MainWindow::setupActions()
                            [this] { openRemoteInBrowser(false); });
     m_actCreatePR = make(tr("Create pull / merge request"), QKeySequence(Qt::CTRL | Qt::Key_R),
                          [this] { openRemoteInBrowser(true); });
+    m_actUndoCommit = make(tr("Undo last commit…"), {}, [this] { undoLastCommit(); });
+    m_actCherryPick = make(tr("Cherry-pick from branch…"), {}, [this] { cherryPickFromBranch(); });
+    m_actRebase = make(tr("Rebase current branch onto…"), {}, [this] { rebaseOnto(); });
+    m_actForcePush = make(tr("Force push…"), {}, [this] { forcePush(); });
+    m_actPushTags = make(tr("Push all tags"), {}, [this] {
+        if (!m_remotes.isEmpty())
+            runOp(tr("Pushing tags"), m_repo, {QStringLiteral("push"), QStringLiteral("--progress"), remoteName(), QStringLiteral("--tags")});
+    });
     m_actGlobalConfig = make(tr("Git settings for this computer…"), QKeySequence(Qt::CTRL | Qt::Key_Comma),
                              [this] { editGitConfig(true); });
     m_actRepoConfig = make(tr("Repository git settings…"), {}, [this] { editGitConfig(false); });
@@ -232,11 +285,14 @@ void MainWindow::setupMenus()
     repo->addAction(m_actRefresh);
     repo->addAction(m_actRepoConfig);
     repo->addAction(m_actOpenRemote);
+    repo->addAction(m_actUndoCommit);
     repo->addAction(m_actPublishHosted);
     repo->addSeparator();
     repo->addAction(m_actFetch);
     repo->addAction(m_actPull);
     repo->addAction(m_actPush);
+    repo->addAction(m_actForcePush);
+    repo->addAction(m_actPushTags);
     repo->addAction(m_actAddRemote);
     repo->addSeparator();
     repo->addAction(m_actStash);
@@ -249,6 +305,8 @@ void MainWindow::setupMenus()
     branch->addAction(m_actNewBranch);
     branch->addAction(m_actCheckoutRemote);
     branch->addAction(m_actMerge);
+    branch->addAction(m_actRebase);
+    branch->addAction(m_actCherryPick);
     branch->addAction(m_actCreatePR);
     branch->addSeparator();
     branch->addAction(m_actDeleteBranch);
@@ -356,6 +414,9 @@ void MainWindow::setupUi()
         menu.addAction(m_actFetch);
         menu.addAction(m_actPull);
         menu.addAction(m_actPush);
+        menu.addSeparator();
+        menu.addAction(m_actForcePush);
+        menu.addAction(m_actPushTags);
         menu.exec(m_syncButton->mapToGlobal(pos));
     });
 
@@ -374,6 +435,33 @@ void MainWindow::setupUi()
     m_selectAll->setTristate(true);
     hdr->addWidget(m_selectAll);
     cv->addWidget(hdrWidget);
+
+    // Shown while a merge / rebase / cherry-pick / revert is in progress.
+    m_opBanner = new QWidget;
+    m_opBanner->setObjectName(QStringLiteral("opBanner"));
+    m_opBanner->setAttribute(Qt::WA_StyledBackground);
+    auto *ob = new QVBoxLayout(m_opBanner);
+    ob->setContentsMargins(12, 8, 10, 8);
+    ob->setSpacing(6);
+    m_opLabel = new QLabel;
+    m_opLabel->setWordWrap(true);
+    m_opLabel->setTextFormat(Qt::PlainText);
+    ob->addWidget(m_opLabel);
+    auto *obButtons = new QHBoxLayout;
+    m_opContinue = new QPushButton(tr("Continue"));
+    m_opContinue->setObjectName(QStringLiteral("primary"));
+    m_opSkip = new QPushButton(tr("Skip"));
+    m_opAbort = new QPushButton(tr("Abort"));
+    obButtons->addWidget(m_opContinue);
+    obButtons->addWidget(m_opSkip);
+    obButtons->addStretch(1);
+    obButtons->addWidget(m_opAbort);
+    ob->addLayout(obButtons);
+    m_opBanner->hide();
+    cv->addWidget(m_opBanner);
+    connect(m_opContinue, &QPushButton::clicked, this, &MainWindow::continueOperation);
+    connect(m_opSkip, &QPushButton::clicked, this, &MainWindow::skipOperation);
+    connect(m_opAbort, &QPushButton::clicked, this, &MainWindow::abortOperation);
 
     m_changesList = new QListWidget;
     m_changesList->setItemDelegate(new ChangeDelegate(m_changesList));
@@ -400,6 +488,10 @@ void MainWindow::setupUi()
     m_commitButton->setCursor(Qt::PointingHandCursor);
     pv->addWidget(m_summary);
     pv->addWidget(m_description);
+    m_amend = new QCheckBox(tr("Amend last commit"));
+    m_amend->setToolTip(tr("Replace the last commit with one that also contains the checked changes and this message"));
+    connect(m_amend, &QCheckBox::toggled, this, &MainWindow::onAmendToggled);
+    pv->addWidget(m_amend);
     pv->addWidget(m_commitButton);
     cv->addWidget(commitPanel);
 
@@ -458,6 +550,7 @@ void MainWindow::setupUi()
     // ── diff ──
     m_diff = new DiffView;
     m_diff->setSplit(QSettings().value(QStringLiteral("splitDiff"), false).toBool());
+    connect(m_diff, &DiffView::excludedLinesChanged, this, &MainWindow::onExcludedLinesChanged);
     connect(m_diff, &DiffView::splitChanged, this, [this](bool split) {
         QSettings().setValue(QStringLiteral("splitDiff"), split);
         if (m_actSplitDiff)
@@ -622,7 +715,7 @@ void MainWindow::changeEvent(QEvent *e)
 void MainWindow::updateEnabled()
 {
     const bool has = !m_repo.isEmpty();
-    for (QAction *a : {m_actRemoveRepo, m_actRepoConfig, m_actOpenRemote, m_actPublishHosted, m_actCreatePR, m_actRefresh, m_actFetch, m_actPull, m_actPush, m_actAddRemote, m_actStash,
+    for (QAction *a : {m_actUndoCommit, m_actCherryPick, m_actRebase, m_actForcePush, m_actPushTags, m_actRemoveRepo, m_actRepoConfig, m_actOpenRemote, m_actPublishHosted, m_actCreatePR, m_actRefresh, m_actFetch, m_actPull, m_actPush, m_actAddRemote, m_actStash,
                        m_actStashPop, m_actFileManager, m_actTerminal, m_actNewBranch, m_actDeleteBranch, m_actMerge,
                        m_actCheckoutRemote})
         a->setEnabled(has);
@@ -794,6 +887,7 @@ void MainWindow::refresh()
         if (!alive())
             return;
         m_gitDir = r.ok() ? r.outText().trimmed() : QString();
+        detectOperation();
         updateSyncButton();
     });
 
@@ -855,7 +949,9 @@ void MainWindow::applyStatus(const QByteArray &raw)
             auto *item = new QListWidgetItem(statusIcon(c), displayPath(c));
             item->setData(kRoleIndex, i);
             item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
-            item->setCheckState(m_excluded.contains(c.path) ? Qt::Unchecked : Qt::Checked);
+            item->setCheckState(m_excluded.contains(c.path) ? Qt::Unchecked
+                                : m_partial.contains(c.path) ? Qt::PartiallyChecked
+                                                             : Qt::Checked);
             item->setToolTip(QStringLiteral("%1%2  %3").arg(QLatin1Char(c.x), QLatin1Char(c.y), displayPath(c)));
             m_changesList->addItem(item);
             if (c.path == selected)
@@ -867,10 +963,13 @@ void MainWindow::applyStatus(const QByteArray &raw)
             m_changesList->setCurrentItem(toSelect);
     }
     m_excluded.intersect(present);
+    for (auto it = m_partial.begin(); it != m_partial.end();)
+        it = present.contains(it.key()) ? std::next(it) : m_partial.erase(it);
 
     m_tabs->setTabText(0, m_changes.isEmpty() ? tr("Changes") : tr("Changes (%1)").arg(m_changes.size()));
     updateSelectAll();
     updateCommitButton();
+    updateOperationBanner();
     if (m_tabs->currentIndex() == 0)
         showChangeDiff(currentChangeIndex(), true);
 }
@@ -897,7 +996,7 @@ void MainWindow::loadHistory()
     const int gen = m_refreshGen;
     const QString repo = m_repo;
     m_git->run(repo, {QStringLiteral("log"), QStringLiteral("-n"), QStringLiteral("500"),
-                      QStringLiteral("--format=%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%s%x1e")},
+                      QStringLiteral("--format=%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%s%x1f%D%x1e")},
                [this, gen, repo](const GitResult &r) {
                    if (gen != m_refreshGen || repo != m_repo)
                        return;
@@ -908,7 +1007,8 @@ void MainWindow::loadHistory()
 void MainWindow::applyHistory(const QByteArray &raw)
 {
     QVector<CommitInfo> commits = GitParse::log(raw);
-    const QString key = commits.isEmpty() ? QString() : commits.first().sha + QString::number(commits.size());
+    // Includes decorations, so a new tag or a moved branch also refreshes the list.
+    const QString key = commits.isEmpty() ? QString() : QString::number(qHash(raw)) + QLatin1Char(':') + QString::number(raw.size());
     if (key == m_historyKey)
         return;
     m_historyKey = key;
@@ -923,6 +1023,7 @@ void MainWindow::applyHistory(const QByteArray &raw)
         item->setData(CommitDelegate::AuthorRole, c.author);
         item->setData(CommitDelegate::TimeRole, GitParse::relativeTime(c.date));
         item->setData(CommitDelegate::ShortShaRole, c.shortSha);
+        item->setData(CommitDelegate::RefsRole, c.refs);
         item->setToolTip(QStringLiteral("%1\n%2 <%3>\n%4").arg(c.sha, c.author, c.email, c.date));
         m_historyList->addItem(item);
         if (c.sha == m_selectedCommit)
@@ -955,7 +1056,14 @@ void MainWindow::showChangeDiff(int index, bool keepScroll)
     if (m_tabs->currentIndex() != 0)
         return;
     const quint64 token = ++m_diffToken;
+    auto noPicking = [this] {
+        m_diffPath.clear();
+        m_diffRaw.clear();
+        m_diff->setLineSelectable(false);
+        m_diff->setExcludedLines({});
+    };
     if (index < 0) {
+        noPicking();
         const int n = static_cast<int>(m_changesList->selectedItems().size());
         m_diff->setMessage(m_changes.isEmpty() ? tr("No local changes\n\nEverything is committed. Edit files and they will show up here.")
                            : n > 1             ? tr("%1 files selected").arg(n)
@@ -963,6 +1071,12 @@ void MainWindow::showChangeDiff(int index, bool keepScroll)
         return;
     }
     const FileChange c = m_changes[index];
+    if (c.isConflicted() || c.isUntracked())
+        noPicking();
+    if (c.isConflicted()) {
+        m_diff->setDiff(conflictAsDiff(absPath(c.path), c.path, m_operation == Operation::Rebase), keepScroll);
+        return;
+    }
     if (c.isUntracked()) {
         m_diff->setDiff(untrackedAsDiff(absPath(c.path), c.path), keepScroll);
         return;
@@ -979,12 +1093,25 @@ void MainWindow::showChangeDiff(int index, bool keepScroll)
     args << c.path;
 
     const QString repo = m_repo;
-    m_git->run(repo, args, [this, token, c, keepScroll, repo](const GitResult &r) {
+    m_git->run(repo, args, [this, token, c, keepScroll, repo, noPicking](const GitResult &r) {
         if (token != m_diffToken || repo != m_repo)
             return;
         if (r.ok() && !r.out.isEmpty()) {
-            m_diff->setDiff(r.outText(), keepScroll);
-        } else if (QFileInfo::exists(absPath(c.path)) && (c.isNew() || !r.ok())) {
+            const QString raw = r.outText();
+            m_diffPath = c.path;
+            m_diffRaw = raw;
+            if (auto it = m_partial.find(c.path); it != m_partial.end() && it->diff != raw) {
+                m_partial.erase(it); // the file changed: old line indexes no longer apply
+                refreshCheckState(c.path);
+                m_statusLabel->setText(tr("%1 changed, so its line selection was reset.").arg(c.path));
+            }
+            m_diff->setDiff(raw, keepScroll);
+            m_diff->setExcludedLines(m_partial.value(c.path).excluded);
+            m_diff->setLineSelectable(canPickLines(c));
+            return;
+        }
+        noPicking();
+        if (QFileInfo::exists(absPath(c.path)) && (c.isNew() || !r.ok())) {
             m_diff->setDiff(untrackedAsDiff(absPath(c.path), c.path), keepScroll);
         } else if (!r.ok()) {
             m_diff->setMessage(r.errorText());
@@ -1011,6 +1138,11 @@ void MainWindow::onChangeItemChanged(QListWidgetItem *item)
             m_excluded.remove(p);
         else
             m_excluded.insert(p);
+        m_partial.remove(p); // the checkbox means "the whole file" again
+        if (p == m_diffPath) {
+            m_diff->setExcludedLines({});
+            m_diff->setLineSelectable(canPickLines(m_changes[it->data(kRoleIndex).toInt()]));
+        }
     }
     m_changesList->viewport()->update();
     updateSelectAll();
@@ -1020,9 +1152,11 @@ void MainWindow::onChangeItemChanged(QListWidgetItem *item)
 void MainWindow::onSelectAllClicked()
 {
     // Partial or none checked → check all; all checked → uncheck all.
-    const bool all = m_excluded.isEmpty();
+    const bool all = m_excluded.isEmpty() && m_partial.isEmpty();
     QSignalBlocker block(m_changesList);
     m_excluded.clear();
+    m_partial.clear();
+    m_diff->setExcludedLines({});
     for (int i = 0; i < m_changesList->count(); ++i) {
         QListWidgetItem *it = m_changesList->item(i);
         if (all) {
@@ -1043,16 +1177,36 @@ void MainWindow::updateSelectAll()
     const int checked = total - static_cast<int>(m_excluded.size());
     m_selectAll->setText(total == 1 ? tr("1 changed file") : tr("%1 changed files").arg(total));
     m_selectAll->setEnabled(total > 0);
-    m_selectAll->setCheckState(checked == 0 ? Qt::Unchecked : checked == total ? Qt::Checked : Qt::PartiallyChecked);
+    m_selectAll->setCheckState(checked == 0                              ? Qt::Unchecked
+                               : checked == total && m_partial.isEmpty() ? Qt::Checked
+                                                                         : Qt::PartiallyChecked);
+    if (const int i = currentChangeIndex(); i >= 0 && m_changes[i].path == m_diffPath)
+        m_diff->setLineSelectable(canPickLines(m_changes[i]));
 }
 
 void MainWindow::updateCommitButton()
 {
     const int checked = static_cast<int>(m_changes.size() - m_excluded.size());
     const QString target = m_branch.isEmpty() ? tr("detached HEAD") : m_branch;
-    m_commitButton->setText(checked > 0 ? tr("Commit %n file(s) to %1", nullptr, checked).arg(target)
-                                        : tr("Commit to %1").arg(target));
-    m_commitButton->setEnabled(!m_repo.isEmpty() && !m_committing && checked > 0
+    const bool amend = m_amend && m_amend->isChecked();
+    if (m_amend)
+        m_amend->setEnabled(m_hasHead && m_operation == Operation::None && !m_committing);
+    if (m_operation == Operation::Rebase || m_operation == Operation::CherryPick || m_operation == Operation::Revert) {
+        m_commitButton->setText(tr("Finish the %1 above first").arg(operationGitName()));
+        m_commitButton->setEnabled(false);
+        return;
+    }
+    if (m_operation == Operation::Merge) {
+        m_commitButton->setText(tr("Commit merge"));
+        m_commitButton->setEnabled(!m_committing && conflictCount() == 0);
+        return;
+    }
+    if (amend)
+        m_commitButton->setText(checked > 0 ? tr("Amend last commit (+%n file(s))", nullptr, checked) : tr("Amend last commit"));
+    else
+        m_commitButton->setText(checked > 0 ? tr("Commit %n file(s) to %1", nullptr, checked).arg(target)
+                                            : tr("Commit to %1").arg(target));
+    m_commitButton->setEnabled(!m_repo.isEmpty() && !m_committing && (checked > 0 || amend)
                                && !m_summary->text().trimmed().isEmpty());
 }
 
@@ -1060,6 +1214,11 @@ void MainWindow::commit()
 {
     if (!m_commitButton->isEnabled())
         return;
+    if (m_operation == Operation::Merge) {
+        continueOperation();
+        return;
+    }
+    const bool amend = m_amend->isChecked();
     QStringList addPaths;
     QStringList commitPaths;
     for (const FileChange &c : std::as_const(m_changes)) {
@@ -1070,7 +1229,7 @@ void MainWindow::commit()
         if (!c.origPath.isEmpty() && c.x == 'R')
             commitPaths << c.origPath;
     }
-    if (addPaths.isEmpty())
+    if (addPaths.isEmpty() && !amend)
         return;
 
     QString msg = m_summary->text().trimmed();
@@ -1093,16 +1252,50 @@ void MainWindow::commit()
     auto finish = [this](bool ok) {
         m_committing = false;
         if (ok) {
+            {
+                QSignalBlocker block(m_amend);
+                m_amend->setChecked(false);
+                m_amendLoadedMsg.clear();
+            }
             m_summary->clear();
             m_description->clear();
             m_excluded.clear();
+            m_partial.clear();
             m_statusLabel->setText(tr("Committed."));
         }
         updateCommitButton();
         refresh();
     };
 
-    const QStringList commitBase{QStringLiteral("commit"), QStringLiteral("-F"), msgFile->fileName()};
+    QStringList partialPaths, fullPaths;
+    for (const FileChange &c : std::as_const(m_changes)) {
+        if (m_excluded.contains(c.path))
+            continue;
+        if (m_partial.contains(c.path) && canPickLines(c)) {
+            partialPaths << c.path;
+        } else {
+            fullPaths << c.path;
+            if (!c.origPath.isEmpty() && c.x == 'R')
+                fullPaths << c.origPath; // stage the old path's removal too
+        }
+    }
+    if (!partialPaths.isEmpty()) {
+        commitPartial(msgFile, amend, fullPaths, partialPaths, finish);
+        return;
+    }
+
+    QStringList commitBase{QStringLiteral("commit"), QStringLiteral("-F"), msgFile->fileName()};
+    if (amend)
+        commitBase << QStringLiteral("--amend");
+    if (addPaths.isEmpty()) {
+        // Amend with no checked files: only the message changes (--only with no paths).
+        m_git->run(repo, commitBase + QStringList{QStringLiteral("--only")}, [this, finish, msgFile](const GitResult &r) {
+            if (!r.ok())
+                showError(tr("Commit failed"), r.errorText());
+            finish(r.ok());
+        });
+        return;
+    }
     auto commitAll = [this, repo, commitBase, msgFile, finish] {
         // Fallback used during a merge, where partial commits are not allowed.
         m_git->run(repo, commitBase, [this, finish, msgFile](const GitResult &r) {
@@ -1144,6 +1337,14 @@ void MainWindow::changesContextMenu(const QPoint &pos)
     const FileChange first = m_changes[indexes.first()];
 
     QMenu menu(this);
+    if (indexes.size() == 1 && first.isConflicted()) {
+        const QString path = first.path;
+        menu.addAction(sideLabel(true), this, [this, path] { resolveConflict(path, ConflictResolution::Ours); });
+        menu.addAction(sideLabel(false), this, [this, path] { resolveConflict(path, ConflictResolution::Theirs); });
+        menu.addAction(tr("Mark as resolved (I edited the file)"), this,
+                       [this, path] { resolveConflict(path, ConflictResolution::MarkResolved); });
+        menu.addSeparator();
+    }
     menu.addAction(indexes.size() == 1 ? tr("Discard changes…") : tr("Discard %1 files…").arg(indexes.size()),
                    this, [this, indexes] { discardChanges(indexes); });
     menu.addSeparator();
@@ -1331,7 +1532,25 @@ void MainWindow::historyContextMenu(const QPoint &pos)
     QMenu menu(this);
     menu.addAction(tr("Copy SHA"), this, [sha] { QGuiApplication::clipboard()->setText(sha); });
     menu.addAction(tr("Create branch from this commit…"), this, [this, sha] { newBranch(sha); });
+    menu.addAction(tr("Create tag…"), this, [this, sha] { createTag(sha); });
+    QStringList tags;
+    for (const QString &ref : item->data(CommitDelegate::RefsRole).toStringList())
+        if (ref.startsWith(QLatin1String("tag: ")))
+            tags << ref.mid(5);
+    for (const QString &tag : std::as_const(tags)) {
+        auto *sub = menu.addMenu(tr("Tag %1").arg(tag));
+        sub->addAction(tr("Push to %1").arg(remoteName()), this, [this, tag] { pushTag(tag); })->setEnabled(!m_remotes.isEmpty());
+        sub->addAction(tr("Delete…"), this, [this, tag] { deleteTag(tag); });
+    }
     menu.addSeparator();
+    if (m_historyList->row(item) == 0 && m_operation == Operation::None) {
+        menu.addAction(tr("Amend this commit…"), this, [this] {
+            m_tabs->setCurrentIndex(0);
+            m_amend->setChecked(true);
+            m_summary->setFocus();
+        });
+        menu.addAction(tr("Undo this commit…"), this, &MainWindow::undoLastCommit);
+    }
     menu.addAction(tr("Revert this commit"), this, [this, sha] {
         if (QMessageBox::question(this, tr("Revert commit"), tr("Create a new commit that undoes %1?").arg(sha.left(8)))
             == QMessageBox::Yes)
