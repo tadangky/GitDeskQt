@@ -387,7 +387,9 @@ void MainWindow::createTag(const QString &sha)
     if (!msg.isEmpty())
         args << QStringLiteral("-a") << QStringLiteral("-m") << msg;
     args << QStringLiteral("--") << tag << sha;
-    const bool doPush = push->isVisible() && push->isChecked();
+    // Not push->isVisible(): the dialog is closed by now, so that is always false and the tag
+    // was never pushed even with the box ticked.
+    const bool doPush = !m_remotes.isEmpty() && push->isChecked();
     runOp(tr("Creating tag %1").arg(tag), m_repo, args, [this, tag, doPush] {
         if (doPush)
             pushTag(tag);
@@ -404,15 +406,26 @@ void MainWindow::pushTag(const QString &tag)
 
 void MainWindow::deleteTag(const QString &tag)
 {
-    QMessageBox box(QMessageBox::Question, tr("Delete tag"), tr("Delete tag \"%1\"?").arg(tag), QMessageBox::NoButton, this);
-    box.setTextFormat(Qt::PlainText);
-    QPushButton *local = box.addButton(tr("Delete locally"), QMessageBox::AcceptRole);
-    QPushButton *both = m_remotes.isEmpty() ? nullptr : box.addButton(tr("Delete here and on %1").arg(remoteName()), QMessageBox::AcceptRole);
-    box.addButton(QMessageBox::Cancel);
-    box.exec();
-    if (box.clickedButton() != local && (!both || box.clickedButton() != both))
+    // Same layout as the Create tag dialog (a QMessageBox clipped the longer button labels).
+    QDialog dlg(this);
+    dlg.setWindowTitle(tr("Delete tag"));
+    dlg.setMinimumWidth(380);
+    auto *v = new QVBoxLayout(&dlg);
+    auto *question = new QLabel(tr("Delete tag \"%1\"?").arg(tag));
+    question->setTextFormat(Qt::PlainText);
+    v->addWidget(question);
+    auto *onRemote = new QCheckBox(tr("Also delete it on %1").arg(remoteName()));
+    onRemote->setVisible(!m_remotes.isEmpty());
+    v->addWidget(onRemote);
+    v->addSpacing(4);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    buttons->button(QDialogButtonBox::Ok)->setText(tr("Delete"));
+    v->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    if (dlg.exec() != QDialog::Accepted)
         return;
-    const bool remote = both && box.clickedButton() == both;
+    const bool remote = !m_remotes.isEmpty() && onRemote->isChecked();
     const QString repo = m_repo;
     runOp(tr("Deleting tag %1").arg(tag), repo, {QStringLiteral("tag"), QStringLiteral("-d"), QStringLiteral("--"), tag},
           [this, repo, tag, remote] {
