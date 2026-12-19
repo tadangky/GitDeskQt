@@ -17,6 +17,9 @@
 #include <QPointer>
 #include <QCryptographicHash>
 #include <QCheckBox>
+#include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QClipboard>
 #include <QCloseEvent>
 #include <QDateTime>
@@ -29,6 +32,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QLocale>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
@@ -36,6 +40,9 @@
 #include <QProcess>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QRadioButton>
+#include <QRegularExpression>
+#include <QSet>
 #include <QSettings>
 #include <QShortcut>
 #include <QScrollArea>
@@ -376,6 +383,15 @@ void MainWindow::setupActions()
     m_actStashPop = make(tr("Restore latest stash"), {}, [this] { stashPop(); });
     m_actFileManager = make(fileManagerName(), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_F), [this] { openInFileManager(); });
     m_actTerminal = make(tr("Open in terminal"), QKeySequence(Qt::CTRL | Qt::Key_QuoteLeft), [this] { openTerminal(); });
+    m_actEditor = make(tr("Open in external editor"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_A), [this] { openInEditor(); });
+    m_actStashes = make(tr("Stashes…"), {}, [this] { showStashes(); });
+    m_actSubmodules = make(tr("Update submodules"), {}, [this] {
+        runOp(tr("Updating submodules"), m_repo,
+              {QStringLiteral("submodule"), QStringLiteral("update"), QStringLiteral("--init"), QStringLiteral("--recursive")});
+    });
+    m_actSubmodules->setToolTip(tr("Check out the commit each submodule should be at (git submodule update --init --recursive)"));
+    m_actSquashMerge = make(tr("Squash and merge…"), {}, [this] { mergeBranch(true); });
+    m_actRenameBranch = make(tr("Rename branch…"), {}, [this] { renameBranch(); });
     m_actNewBranch = make(tr("New branch…"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_N), [this] { newBranch(); });
     m_actDeleteBranch = make(tr("Delete branch…"), {}, [this] { deleteBranch(); });
     m_actMerge = make(tr("Merge into current branch…"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_M), [this] { mergeBranch(); });
@@ -458,6 +474,13 @@ void MainWindow::setupMenus()
     auto *view = menuBar()->addMenu(tr("&View"));
     view->addAction(tr("Changes"), QKeySequence(Qt::CTRL | Qt::Key_1), this, [this] { m_tabs->setCurrentIndex(0); });
     view->addAction(tr("History"), QKeySequence(Qt::CTRL | Qt::Key_2), this, [this] { m_tabs->setCurrentIndex(1); });
+    view->addAction(tr("Find commit"), QKeySequence::Find, this, [this] {
+        if (m_repo.isEmpty())
+            return;
+        m_tabs->setCurrentIndex(1);
+        m_historySearch->setFocus();
+        m_historySearch->selectAll();
+    });
     view->addSeparator();
     auto *theme = view->addMenu(tr("Theme"));
     theme->addAction(m_actThemeSystem);
@@ -489,18 +512,25 @@ void MainWindow::setupMenus()
     repo->addSeparator();
     repo->addAction(m_actStash);
     repo->addAction(m_actStashPop);
+    repo->addAction(m_actStashes);
     repo->addSeparator();
     repo->addAction(m_actFileManager);
     repo->addAction(m_actTerminal);
+    repo->addAction(m_actEditor);
+    repo->addSeparator();
+    repo->addAction(m_actSubmodules);
+    repo->addAction(tr("Choose external editor…"), this, [this] { chooseEditor(); });
 
     auto *branch = menuBar()->addMenu(tr("&Branch"));
     branch->addAction(m_actNewBranch);
     branch->addAction(m_actCheckoutRemote);
     branch->addAction(m_actMerge);
+    branch->addAction(m_actSquashMerge);
     branch->addAction(m_actRebase);
     branch->addAction(m_actCherryPick);
     branch->addAction(m_actCreatePR);
     branch->addSeparator();
+    branch->addAction(m_actRenameBranch);
     branch->addAction(m_actDeleteBranch);
 
     auto *help = menuBar()->addMenu(tr("&Help"));
@@ -741,6 +771,17 @@ void MainWindow::setupUi()
     m_historyList->setUniformItemSizes(true);
     m_historyList->setContextMenuPolicy(Qt::CustomContextMenu);
     m_historyList->setMouseTracking(true);
+    m_historyList->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    // Dragging commits reorders them (an interactive rebase, after a confirmation).
+    m_historyList->setDragDropMode(QAbstractItemView::InternalMove);
+    m_historyList->setDefaultDropAction(Qt::MoveAction);
+    connect(m_historyList->model(), &QAbstractItemModel::rowsMoved, this,
+            [this] { QMetaObject::invokeMethod(this, &MainWindow::onHistoryRowsMoved, Qt::QueuedConnection); });
+    m_historySearch = new QLineEdit;
+    m_historySearch->setObjectName(QStringLiteral("historySearch"));
+    m_historySearch->setPlaceholderText(tr("Filter commits (message, author, SHA)"));
+    m_historySearch->setClearButtonEnabled(true);
+    connect(m_historySearch, &QLineEdit::textChanged, this, &MainWindow::applyHistoryFilter);
     m_commitFiles = new QListWidget;
     auto *commitDelegate = new ChangeDelegate(m_commitFiles);
     commitDelegate->onFolderToggled = [this](const QString &folder) {
@@ -776,7 +817,21 @@ void MainWindow::setupUi()
     fh->addWidget(m_commitGroupButton);
     fv->addWidget(filesHeader);
     fv->addWidget(m_commitFiles, 1);
-    m_historySplitter->addWidget(m_historyList);
+    {
+        auto *pane = new QWidget;
+        auto *hv = new QVBoxLayout(pane);
+        hv->setContentsMargins(0, 0, 0, 0);
+        hv->setSpacing(0);
+        auto *bar = new QWidget;
+        bar->setObjectName(QStringLiteral("changesHeader"));
+        bar->setAttribute(Qt::WA_StyledBackground);
+        auto *bl = new QHBoxLayout(bar);
+        bl->setContentsMargins(10, 6, 10, 6);
+        bl->addWidget(m_historySearch);
+        hv->addWidget(bar);
+        hv->addWidget(m_historyList, 1);
+        m_historySplitter->addWidget(pane);
+    }
     m_historySplitter->addWidget(filesPane);
     m_historySplitter->setStretchFactor(0, 3);
     m_historySplitter->setStretchFactor(1, 2);
@@ -804,6 +859,8 @@ void MainWindow::setupUi()
     m_groupByFolder = QSettings().value(QStringLiteral("groupByFolder"), true).toBool();
     m_actGroupFolders->setChecked(m_groupByFolder);
     connect(m_diff, &DiffView::excludedLinesChanged, this, &MainWindow::onExcludedLinesChanged);
+    connect(m_diff, &DiffView::discardLinesRequested, this, &MainWindow::discardLines);
+    connect(m_diff, &DiffView::optionsChanged, this, &MainWindow::reshowDiff);
     connect(m_diff, &DiffView::splitChanged, this, [this](bool split) {
         QSettings().setValue(QStringLiteral("splitDiff"), split);
         if (m_actSplitDiff)
@@ -1028,7 +1085,7 @@ void MainWindow::updateEnabled()
 {
     const bool has = !m_repo.isEmpty();
     for (QAction *a : {m_actUndoCommit, m_actCherryPick, m_actRebase, m_actForcePush, m_actPushTags, m_actRemoveRepo, m_actRepoConfig, m_actOpenRemote, m_actPublishHosted, m_actCreatePR, m_actRefresh, m_actFetch, m_actPull, m_actPush, m_actAddRemote, m_actStash,
-                       m_actStashPop, m_actFileManager, m_actTerminal, m_actNewBranch, m_actDeleteBranch, m_actMerge,
+                       m_actStashPop, m_actFileManager, m_actTerminal, m_actEditor, m_actStashes, m_actRenameBranch, m_actSquashMerge, m_actSubmodules, m_actNewBranch, m_actDeleteBranch, m_actMerge,
                        m_actCheckoutRemote})
         a->setEnabled(has);
     m_branchButton->setEnabled(has);
@@ -1206,6 +1263,60 @@ void MainWindow::openRepository(const QString &path)
     QSettings().setValue(QStringLiteral("lastRepository"), m_repo);
     m_diff->setMessage(QString());
     refresh();
+    checkLfs();
+}
+
+// A repository that stores files with Git LFS needs the git-lfs extension, or those files are
+// checked out as small pointer files. Tells the user once per repository and session.
+void MainWindow::checkLfs()
+{
+    static QSet<QString> warned;
+    QFile f(QDir(m_repo).filePath(QStringLiteral(".gitattributes")));
+    if (warned.contains(m_repo) || !f.open(QIODevice::ReadOnly) || !f.readAll().contains("filter=lfs"))
+        return;
+    const QString repo = m_repo;
+    m_git->run(repo, {QStringLiteral("lfs"), QStringLiteral("version")}, [this, repo](const GitResult &r) {
+        if (r.ok() || repo != m_repo || warned.contains(repo))
+            return;
+        warned.insert(repo);
+        QMessageBox box(QMessageBox::Warning, tr("Git LFS"),
+                        tr("This repository stores some files with Git LFS, but Git LFS is not installed.\n\n"
+                           "Without it those files appear as small pointer files. Install it from git-lfs.com, "
+                           "then run \"git lfs install\" once."),
+                        QMessageBox::Ok, this);
+        box.setTextFormat(Qt::PlainText);
+        QPushButton *site = box.addButton(tr("Open git-lfs.com"), QMessageBox::ActionRole);
+        box.exec();
+        if (box.clickedButton() == site)
+            QDesktopServices::openUrl(QUrl(QStringLiteral("https://git-lfs.com")));
+    });
+}
+
+// Diffs that are better told in words: a Git LFS pointer file, or a submodule that moved.
+QString MainWindow::describeSpecialDiff(const QString &raw)
+{
+    static const QRegularExpression lfsOid(QStringLiteral("^([+-])oid sha256:([0-9a-f]{64})$"), QRegularExpression::MultilineOption);
+    static const QRegularExpression lfsSize(QStringLiteral("^([+-])size (\\d+)$"), QRegularExpression::MultilineOption);
+    if (raw.contains(QLatin1String("version https://git-lfs.github.com/spec/v1"))) {
+        QString before, after;
+        for (auto it = lfsSize.globalMatch(raw); it.hasNext();) {
+            const auto m = it.next();
+            (m.captured(1) == QLatin1String("-") ? before : after) = QLocale().formattedDataSize(m.captured(2).toLongLong());
+        }
+        if (before.isEmpty() && after.isEmpty() && !lfsOid.match(raw).hasMatch())
+            return QString();
+        QString text = tr("This file is stored with Git LFS.");
+        if (!before.isEmpty() && !after.isEmpty())
+            text += QLatin1Char('\n') + tr("Size: %1 → %2").arg(before, after);
+        else if (!after.isEmpty())
+            text += QLatin1Char('\n') + tr("Added, %1").arg(after);
+        else if (!before.isEmpty())
+            text += QLatin1Char('\n') + tr("Deleted, was %1").arg(before);
+        return text;
+    }
+    if (raw.startsWith(QLatin1String("Submodule ")))
+        return tr("Submodule") + QStringLiteral("\n\n") + raw.trimmed();
+    return QString();
 }
 
 // ──────────────────────────────── refresh ────────────────────────────────
@@ -1692,6 +1803,7 @@ void MainWindow::applyHistory(const QByteArray &raw)
         toSelect = m_historyList->item(0);
     if (toSelect)
         m_historyList->setCurrentItem(toSelect);
+    applyHistoryFilter();
     block.unblock();
     if (m_tabs->currentIndex() == 1)
         onCommitSelected(); // selection was set with signals blocked
@@ -1722,6 +1834,7 @@ void MainWindow::showChangeDiff(int index, bool keepScroll)
         m_diffPath.clear();
         m_diffRaw.clear();
         m_diff->setLineSelectable(false);
+        m_diff->setDiscardable(false);
         m_diff->setExcludedLines({});
     };
     if (index < 0) {
@@ -1751,8 +1864,11 @@ void MainWindow::showChangeDiff(int index, bool keepScroll)
         m_diff->setDiff(untrackedAsDiff(absPath(c.path), c.path), keepScroll);
         return;
     }
+    // Hidden whitespace: the diff no longer matches the file, so lines cannot be picked or discarded.
+    const bool whitespaceHidden = DiffView::ignoreWhitespace();
     QStringList args{QStringLiteral("diff"), QStringLiteral("--no-color"), QStringLiteral("--no-ext-diff"),
-                     QStringLiteral("-M")};
+                     QStringLiteral("-M"), QStringLiteral("--submodule=log")};
+    args << DiffView::gitDiffOptions();
     if (m_hasHead)
         args << QStringLiteral("HEAD");
     else
@@ -1763,9 +1879,14 @@ void MainWindow::showChangeDiff(int index, bool keepScroll)
     args << c.path;
 
     const QString repo = m_repo;
-    m_git->run(repo, args, [this, token, c, keepScroll, repo, noPicking](const GitResult &r) {
+    m_git->run(repo, args, [this, token, c, keepScroll, repo, noPicking, whitespaceHidden](const GitResult &r) {
         if (token != m_diffToken || repo != m_repo)
             return;
+        if (r.ok() && !r.out.isEmpty() && whitespaceHidden) {
+            noPicking();
+            m_diff->setDiff(r.outText(), keepScroll);
+            return;
+        }
         if (r.ok() && !r.out.isEmpty()) {
             const QString raw = r.outText();
             m_diffPath = c.path;
@@ -1775,9 +1896,15 @@ void MainWindow::showChangeDiff(int index, bool keepScroll)
                 refreshCheckState(c.path);
                 m_statusLabel->setText(tr("%1 changed, so its line selection was reset.").arg(c.path));
             }
+            if (const QString special = describeSpecialDiff(raw); !special.isEmpty()) {
+                noPicking();
+                m_diff->setMessage(special);
+                return;
+            }
             m_diff->setDiff(raw, keepScroll);
             m_diff->setExcludedLines(m_partial.value(c.path).excluded);
             m_diff->setLineSelectable(canPickLines(c));
+            m_diff->setDiscardable(canPickLines(c));
             return;
         }
         noPicking();
@@ -1786,7 +1913,8 @@ void MainWindow::showChangeDiff(int index, bool keepScroll)
         } else if (!r.ok()) {
             m_diff->setMessage(r.errorText());
         } else {
-            m_diff->setMessage(tr("No content changes (mode or line-ending change only)"));
+            m_diff->setMessage(whitespaceHidden ? tr("Only whitespace changed\n\nTurn off \"Hide whitespace changes\" in Options to see it.")
+                                                : tr("No content changes (mode or line-ending change only)"));
         }
     });
 }
@@ -2100,6 +2228,7 @@ void MainWindow::changesContextMenu(const QPoint &pos)
     menu.addSeparator();
     if (indexes.size() == 1) {
         menu.addAction(tr("Open file"), this, [this, first] { openFile(absPath(first.path)); });
+        menu.addAction(tr("Open in external editor"), this, [this, first] { openInEditor(absPath(first.path)); });
         menu.addAction(fileManagerName(), this, [this, first] { openInFileManager(absPath(first.path)); });
         menu.addAction(tr("Copy path"), this, [first] { QGuiApplication::clipboard()->setText(first.path); });
         menu.addSeparator();
@@ -2179,6 +2308,49 @@ void MainWindow::discardChanges(const QList<int> &indexes)
                nulJoin(rmCached));
 }
 
+void MainWindow::discardLines(const QSet<int> &lines)
+{
+    if (m_diffPath.isEmpty() || lines.isEmpty())
+        return;
+    const QString path = m_diffPath;
+    QMessageBox box(QMessageBox::Warning, tr("Discard lines"),
+                    (lines.size() == 1 ? tr("Discard 1 changed line in %1?\n\nThis cannot be undone.").arg(path)
+                                        : tr("Discard %1 changed lines in %2?\n\nThis cannot be undone.").arg(lines.size()).arg(path)),
+                    QMessageBox::Yes | QMessageBox::No, this);
+    box.setTextFormat(Qt::PlainText);
+    box.setDefaultButton(QMessageBox::No);
+    if (box.exec() != QMessageBox::Yes)
+        return;
+    const QByteArray patch = GitParse::discardPatch(m_diffRaw, lines);
+    if (patch.isEmpty())
+        return;
+    const QString repo = m_repo;
+    m_git->run(repo, {QStringLiteral("apply"), QStringLiteral("-R"), QStringLiteral("--recount"), QStringLiteral("--whitespace=nowarn"),
+                      QStringLiteral("-")},
+               [this, repo, path](const GitResult &r) {
+                   if (repo != m_repo)
+                       return;
+                   if (!r.ok())
+                       showError(tr("Discard lines"), r.errorText());
+                   m_partial.remove(path); // the file changed: picked line indexes no longer apply
+                   refresh();
+               },
+               patch);
+}
+
+// Shows the current diff again, e.g. after the diff options changed.
+void MainWindow::reshowDiff()
+{
+    if (m_tabs->currentIndex() == 0) {
+        showChangeDiff(currentChangeIndex(), true);
+    } else if (!m_commitFiles->selectedItems().isEmpty()) {
+        onCommitFileSelected();
+    } else {
+        m_commitFiles->clear(); // reload the whole commit
+        onCommitSelected();
+    }
+}
+
 void MainWindow::ignorePath(const QString &path)
 {
     QFile f(QDir(m_repo).filePath(QStringLiteral(".gitignore")));
@@ -2212,7 +2384,10 @@ void MainWindow::onCommitSelected()
         m_diff->setMessage(m_commits.isEmpty() ? tr("No commits yet") : tr("Select a commit to see its changes"));
         return;
     }
-    const QString sha = sel.first()->data(kRoleIndex).toString();
+    QListWidgetItem *shown = m_historyList->currentItem();
+    if (!shown || !shown->isSelected())
+        shown = sel.first();
+    const QString sha = shown->data(kRoleIndex).toString();
     const bool sameCommit = (sha == m_selectedCommit) && m_commitFiles->count() > 0;
     m_selectedCommit = sha;
     const quint64 token = ++m_diffToken;
@@ -2228,8 +2403,9 @@ void MainWindow::onCommitSelected()
                    }
                });
     // The commit's changes only: the message is shown above in the commit header.
-    m_git->run(repo, {QStringLiteral("show"), QStringLiteral("--no-color"), QStringLiteral("--no-ext-diff"), QStringLiteral("-M"),
-                      QStringLiteral("--diff-merges=first-parent"), QStringLiteral("--format="), QStringLiteral("-p"), sha},
+    m_git->run(repo, QStringList{QStringLiteral("show"), QStringLiteral("--no-color"), QStringLiteral("--no-ext-diff"), QStringLiteral("-M"),
+                      QStringLiteral("--diff-merges=first-parent"), QStringLiteral("--format="), QStringLiteral("-p"),
+                      QStringLiteral("--submodule=log")} + DiffView::gitDiffOptions() + QStringList{sha},
                [this, token, repo](const GitResult &r) {
                    if (token != m_diffToken || repo != m_repo)
                        return;
@@ -2268,7 +2444,8 @@ void MainWindow::onCommitFileSelected()
         return;
     }
     QStringList args{QStringLiteral("show"), QStringLiteral("--no-color"), QStringLiteral("--no-ext-diff"), QStringLiteral("-M"),
-                     QStringLiteral("--diff-merges=first-parent"), QStringLiteral("--format="), m_selectedCommit, QStringLiteral("--")};
+                     QStringLiteral("--diff-merges=first-parent"), QStringLiteral("--format="), QStringLiteral("--submodule=log")};
+    args << DiffView::gitDiffOptions() << m_selectedCommit << QStringLiteral("--");
     if (!orig.isEmpty())
         args << orig;
     args << path;
@@ -2277,10 +2454,12 @@ void MainWindow::onCommitFileSelected()
     m_git->run(repo, args, [this, token, repo](const GitResult &r) {
         if (token != m_diffToken || repo != m_repo)
             return;
-        if (r.ok())
-            m_diff->setDiff(r.outText());
-        else
+        if (!r.ok())
             m_diff->setMessage(r.errorText());
+        else if (const QString special = describeSpecialDiff(r.outText()); !special.isEmpty())
+            m_diff->setMessage(special);
+        else
+            m_diff->setDiff(r.outText());
     });
 }
 
@@ -2291,6 +2470,17 @@ void MainWindow::historyContextMenu(const QPoint &pos)
         return;
     const QString sha = item->data(kRoleIndex).toString();
     QMenu menu(this);
+    const auto selected = m_historyList->selectedItems();
+    if (selected.size() > 1 && selected.contains(item)) {
+        QStringList shas;
+        for (QListWidgetItem *it : selected)
+            shas << it->data(kRoleIndex).toString();
+        menu.addAction(tr("Squash %n commits…", nullptr, int(shas.size())), this, [this, shas] { squashCommits(shas); })
+            ->setEnabled(m_operation == Operation::None);
+        menu.addAction(tr("Copy SHAs"), this, [shas] { QGuiApplication::clipboard()->setText(shas.join(QLatin1Char('\n'))); });
+        menu.exec(m_historyList->viewport()->mapToGlobal(pos));
+        return;
+    }
     menu.addAction(tr("Copy SHA"), this, [sha] { QGuiApplication::clipboard()->setText(sha); });
     menu.addAction(tr("Create branch from this commit…"), this, [this, sha] { newBranch(sha); });
     menu.addAction(tr("Create tag…"), this, [this, sha] { createTag(sha); });
@@ -2341,7 +2531,80 @@ void MainWindow::switchBranch(const QString &name)
         showError(tr("Switch branch"), tr("Refusing to use a branch name that starts with \"-\"."));
         return;
     }
-    runOp(tr("Switching to %1").arg(name), m_repo, {QStringLiteral("switch"), name});
+    switchWithChanges(name, {QStringLiteral("switch"), name});
+}
+
+namespace {
+QString leftOnMessage(const QString &branch)
+{
+    return QStringLiteral("GitDesk Qt: changes left on ") + branch;
+}
+} // namespace
+
+// Switches branch; with uncommitted changes, asks whether they stay on the current branch
+// (stashed under its name, offered back when returning) or come along.
+void MainWindow::switchWithChanges(const QString &target, const QStringList &switchArgs)
+{
+    const QString repo = m_repo;
+    auto doSwitch = [this, repo, target, switchArgs] {
+        runOp(tr("Switching to %1").arg(target), repo, switchArgs, [this, repo, target] { offerLeftChanges(repo, target); });
+    };
+    if (m_changes.isEmpty() || m_branch.isEmpty()) {
+        doSwitch();
+        return;
+    }
+    const QString current = m_branch;
+    QDialog dlg(this);
+    dlg.setWindowTitle(tr("Switch branch"));
+    dlg.setMinimumWidth(420);
+    auto *v = new QVBoxLayout(&dlg);
+    auto *text = new QLabel(m_changes.size() == 1 ? tr("You have 1 changed file on %1.").arg(current)
+                                                        : tr("You have %1 changed files on %2.").arg(m_changes.size()).arg(current));
+    text->setTextFormat(Qt::PlainText);
+    v->addWidget(text);
+    auto *leave = new QRadioButton(tr("Leave my changes on %1").arg(current));
+    auto *bring = new QRadioButton(tr("Bring my changes to %1").arg(target));
+    leave->setChecked(true);
+    v->addWidget(leave);
+    v->addWidget(bring);
+    auto *hint = new QLabel(tr("Left changes are stashed and offered back when you return to %1.").arg(current));
+    hint->setObjectName(QStringLiteral("muted"));
+    hint->setWordWrap(true);
+    v->addWidget(hint);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    buttons->button(QDialogButtonBox::Ok)->setText(tr("Switch branch"));
+    v->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+    if (bring->isChecked()) {
+        doSwitch();
+        return;
+    }
+    runOp(tr("Leaving changes on %1").arg(current), repo,
+          {QStringLiteral("stash"), QStringLiteral("push"), QStringLiteral("-u"), QStringLiteral("-m"), leftOnMessage(current)}, doSwitch);
+}
+
+void MainWindow::offerLeftChanges(const QString &repo, const QString &branch)
+{
+    m_git->run(repo, {QStringLiteral("stash"), QStringLiteral("list"), QStringLiteral("--format=%gd%x1f%s%x1f%cr")},
+               [this, repo, branch](const GitResult &r) {
+                   if (repo != m_repo || !r.ok())
+                       return;
+                   for (const QString &l : r.outText().split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+                       const QStringList f = l.split(QChar(0x1f));
+                       if (f.size() < 3 || !f[1].endsWith(leftOnMessage(branch)))
+                           continue;
+                       QMessageBox box(QMessageBox::Question, tr("Changes left on %1").arg(branch),
+                                       tr("You left changes on %1 (%2). Restore them now?").arg(branch, f[2]),
+                                       QMessageBox::Yes | QMessageBox::No, this);
+                       box.setTextFormat(Qt::PlainText);
+                       if (box.exec() == QMessageBox::Yes)
+                           runOp(tr("Restoring changes"), repo, {QStringLiteral("stash"), QStringLiteral("pop"), f[0]});
+                       return;
+                   }
+               });
 }
 
 void MainWindow::newBranch(const QString &startPoint)
@@ -2363,6 +2626,51 @@ void MainWindow::newBranch(const QString &startPoint)
     runOp(tr("Creating branch %1").arg(name), m_repo, args);
 }
 
+void MainWindow::renameBranch()
+{
+    if (m_repo.isEmpty() || m_branch.isEmpty())
+        return;
+    const QString old = m_branch;
+    QDialog dlg(this);
+    dlg.setWindowTitle(tr("Rename branch"));
+    dlg.setMinimumWidth(380);
+    auto *v = new QVBoxLayout(&dlg);
+    v->addWidget(new QLabel(tr("New name for %1:").arg(old)));
+    auto *name = new QLineEdit(old);
+    v->addWidget(name);
+    auto *onRemote = new QCheckBox(tr("Also rename it on %1").arg(remoteName()));
+    onRemote->setVisible(m_hasUpstream && !m_remotes.isEmpty());
+    onRemote->setChecked(true);
+    v->addWidget(onRemote);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    buttons->button(QDialogButtonBox::Ok)->setText(tr("Rename"));
+    v->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+    QString newName = name->text().trimmed();
+    newName.replace(QLatin1Char(' '), QLatin1Char('-'));
+    if (newName.isEmpty() || newName == old)
+        return;
+    if (optionLike(newName)) {
+        showError(tr("Rename branch"), tr("A branch name cannot start with \"-\"."));
+        return;
+    }
+    const bool remote = m_hasUpstream && !m_remotes.isEmpty() && onRemote->isChecked();
+    const QString repo = m_repo, rn = remoteName();
+    runOp(tr("Renaming %1 to %2").arg(old, newName), repo, {QStringLiteral("branch"), QStringLiteral("-m"), old, newName},
+          [this, repo, rn, old, newName, remote] {
+              if (!remote)
+                  return;
+              runOp(tr("Publishing %1").arg(newName), repo,
+                    {QStringLiteral("push"), QStringLiteral("--progress"), QStringLiteral("-u"), rn, newName}, [this, repo, rn, old] {
+                        runOp(tr("Deleting %1 on %2").arg(old, rn), repo,
+                              {QStringLiteral("push"), rn, QStringLiteral("--delete"), old});
+                    });
+          });
+}
+
 void MainWindow::deleteBranch()
 {
     QStringList candidates = m_localBranches;
@@ -2371,35 +2679,82 @@ void MainWindow::deleteBranch()
         QMessageBox::information(this, tr("Delete branch"), tr("There is no other local branch to delete."));
         return;
     }
-    bool ok = false;
-    const QString name = QInputDialog::getItem(this, tr("Delete branch"), tr("Branch to delete:"), candidates, 0, false, &ok);
-    if (!ok || name.isEmpty() || optionLike(name))
-        return;
-    if (QMessageBox::question(this, tr("Delete branch"), tr("Delete local branch \"%1\"?").arg(name)) != QMessageBox::Yes)
-        return;
     const QString repo = m_repo;
-    m_git->run(repo, {QStringLiteral("branch"), QStringLiteral("-d"), name}, [this, repo, name](const GitResult &r) {
-        if (r.ok()) {
-            refresh();
-            return;
-        }
-        if (!r.errorText().contains(QLatin1String("not fully merged"))) {
-            showError(tr("Delete branch"), r.errorText());
-            return;
-        }
-        if (QMessageBox::warning(this, tr("Delete branch"),
-                                 tr("\"%1\" has commits that are not merged anywhere.\nDelete it anyway?").arg(name),
-                                 QMessageBox::Yes | QMessageBox::No)
-            == QMessageBox::Yes)
-            runOp(tr("Deleting %1").arg(name), repo, {QStringLiteral("branch"), QStringLiteral("-D"), name});
-    });
+    // Which branches have a counterpart on a remote, to offer deleting it there too.
+    m_git->run(repo, {QStringLiteral("for-each-ref"), QStringLiteral("--format=%(refname:short)%1f%(upstream:short)"),
+                      QStringLiteral("refs/heads")},
+               [this, repo, candidates](const GitResult &refs) {
+                   if (repo != m_repo)
+                       return;
+                   QHash<QString, QString> upstream;
+                   for (const QString &l : refs.outText().split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+                       const QStringList f = l.split(QChar(0x1f));
+                       if (f.size() == 2 && !f[1].isEmpty())
+                           upstream.insert(f[0], f[1]);
+                   }
+                   QDialog dlg(this);
+                   dlg.setWindowTitle(tr("Delete branch"));
+                   dlg.setMinimumWidth(380);
+                   auto *v = new QVBoxLayout(&dlg);
+                   v->addWidget(new QLabel(tr("Branch to delete:")));
+                   auto *combo = new QComboBox;
+                   combo->addItems(candidates);
+                   v->addWidget(combo);
+                   auto *onRemote = new QCheckBox;
+                   v->addWidget(onRemote);
+                   auto sync = [this, combo, onRemote, upstream] {
+                       const QString up = upstream.value(combo->currentText());
+                       const QString remote = up.section(QLatin1Char('/'), 0, 0);
+                       onRemote->setVisible(!up.isEmpty() && m_remotes.contains(remote));
+                       onRemote->setText(tr("Also delete %1 on %2").arg(up.section(QLatin1Char('/'), 1), remote));
+                       onRemote->setChecked(false);
+                   };
+                   connect(combo, &QComboBox::currentIndexChanged, &dlg, sync);
+                   sync();
+                   auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+                   buttons->button(QDialogButtonBox::Ok)->setText(tr("Delete"));
+                   v->addWidget(buttons);
+                   connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+                   connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+                   if (dlg.exec() != QDialog::Accepted)
+                       return;
+                   const QString name = combo->currentText();
+                   if (name.isEmpty() || optionLike(name))
+                       return;
+                   const QString up = upstream.value(name);
+                   const bool remote = onRemote->isVisibleTo(&dlg) && onRemote->isChecked(); // the dialog is closed by now
+                   const QString remoteName_ = up.section(QLatin1Char('/'), 0, 0), remoteBranch = up.section(QLatin1Char('/'), 1);
+                   auto deleteRemote = [this, repo, remote, remoteName_, remoteBranch] {
+                       if (remote)
+                           runOp(tr("Deleting %1 on %2").arg(remoteBranch, remoteName_), repo,
+                                 {QStringLiteral("push"), remoteName_, QStringLiteral("--delete"), remoteBranch});
+                   };
+                   m_git->run(repo, {QStringLiteral("branch"), QStringLiteral("-d"), name},
+                              [this, repo, name, deleteRemote](const GitResult &r) {
+                                  if (r.ok()) {
+                                      deleteRemote();
+                                      refresh();
+                                      return;
+                                  }
+                                  if (!r.errorText().contains(QLatin1String("not fully merged"))) {
+                                      showError(tr("Delete branch"), r.errorText());
+                                      return;
+                                  }
+                                  if (QMessageBox::warning(this, tr("Delete branch"),
+                                                           tr("\"%1\" has commits that are not merged anywhere.\nDelete it anyway?").arg(name),
+                                                           QMessageBox::Yes | QMessageBox::No)
+                                      == QMessageBox::Yes)
+                                      runOp(tr("Deleting %1").arg(name), repo, {QStringLiteral("branch"), QStringLiteral("-D"), name},
+                                            deleteRemote);
+                              });
+               });
 }
 
-void MainWindow::mergeBranch()
+void MainWindow::mergeBranch(bool squash)
 {
     const QString repo = m_repo;
     m_git->run(repo, {QStringLiteral("for-each-ref"), QStringLiteral("--format=%(refname:short)"), QStringLiteral("refs/heads"), QStringLiteral("refs/remotes")},
-               [this, repo](const GitResult &r) {
+               [this, repo, squash](const GitResult &r) {
                    QStringList refs;
                    for (const QString &x : r.outText().split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
                        const QString t = x.trimmed();
@@ -2409,11 +2764,26 @@ void MainWindow::mergeBranch()
                    if (refs.isEmpty())
                        return;
                    bool ok = false;
-                   const QString name = QInputDialog::getItem(this, tr("Merge"),
-                                                              tr("Merge into %1:").arg(m_branch.isEmpty() ? tr("HEAD") : m_branch),
+                   const QString into = m_branch.isEmpty() ? tr("HEAD") : m_branch;
+                   const QString name = QInputDialog::getItem(this, squash ? tr("Squash and merge") : tr("Merge"),
+                                                              squash ? tr("Squash all commits of a branch into %1:").arg(into)
+                                                                     : tr("Merge into %1:").arg(into),
                                                               refs, 0, false, &ok);
-                   if (ok && !name.isEmpty() && !optionLike(name))
+                   if (!ok || name.isEmpty() || optionLike(name))
+                       return;
+                   if (!squash) {
                        runOp(tr("Merging %1").arg(name), repo, {QStringLiteral("merge"), QStringLiteral("--no-edit"), name});
+                       return;
+                   }
+                   // The changes are staged but not committed: the user writes the message.
+                   runOp(tr("Squashing %1").arg(name), repo, {QStringLiteral("merge"), QStringLiteral("--squash"), name}, [this, repo, name] {
+                       if (repo != m_repo)
+                           return;
+                       m_tabs->setCurrentIndex(0);
+                       if (m_summary->text().trimmed().isEmpty())
+                           m_summary->setText(tr("Squash merge of %1").arg(name));
+                       m_summary->setFocus();
+                   });
                });
 }
 
@@ -2442,10 +2812,9 @@ void MainWindow::checkoutRemoteBranch()
                        return;
                    }
                    if (m_localBranches.contains(local))
-                       runOp(tr("Switching to %1").arg(local), repo, {QStringLiteral("switch"), local});
+                       switchWithChanges(local, {QStringLiteral("switch"), local});
                    else
-                       runOp(tr("Checking out %1").arg(ref), repo,
-                             {QStringLiteral("switch"), QStringLiteral("--track"), QStringLiteral("-c"), local, ref});
+                       switchWithChanges(local, {QStringLiteral("switch"), QStringLiteral("--track"), QStringLiteral("-c"), local, ref});
                });
 }
 

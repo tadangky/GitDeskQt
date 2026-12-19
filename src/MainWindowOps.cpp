@@ -12,21 +12,28 @@
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QFile>
+#include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
-#include <QStatusBar>
 #include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QPointer>
+#include <QProcess>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QSettings>
+#include <QSplitter>
+#include <QStandardPaths>
+#include <QStatusBar>
 #include <QTabWidget>
 #include <QTemporaryFile>
 #include <QVBoxLayout>
 
+#include <algorithm>
 #include <memory>
 
 namespace {
@@ -685,4 +692,426 @@ void MainWindow::commitPartial(std::shared_ptr<QTemporaryFile> msgFile, bool ame
         }, step.input);
     };
     (*runNext)();
+}
+
+// Lists the stashes with their changes; each can be applied, restored (applied and dropped) or dropped.
+void MainWindow::showStashes()
+{
+    if (m_repo.isEmpty())
+        return;
+    const QString repo = m_repo;
+    QDialog dlg(this);
+    dlg.setObjectName(QStringLiteral("stashDialog"));
+    dlg.setWindowTitle(tr("Stashes"));
+    dlg.resize(900, 560);
+    auto *v = new QVBoxLayout(&dlg);
+    auto *split = new QSplitter;
+    auto *list = new QListWidget;
+    list->setObjectName(QStringLiteral("stashList"));
+    auto *diff = new DiffView;
+    split->addWidget(list);
+    split->addWidget(diff);
+    split->setStretchFactor(1, 1);
+    split->setSizes({260, 640});
+    v->addWidget(split, 1);
+    auto *buttons = new QDialogButtonBox;
+    QPushButton *apply = buttons->addButton(tr("Apply"), QDialogButtonBox::ActionRole);
+    QPushButton *pop = buttons->addButton(tr("Restore"), QDialogButtonBox::ActionRole);
+    QPushButton *drop = buttons->addButton(tr("Drop…"), QDialogButtonBox::ActionRole);
+    buttons->addButton(QDialogButtonBox::Close);
+    apply->setToolTip(tr("Apply the changes and keep the stash"));
+    pop->setToolTip(tr("Apply the changes and remove the stash"));
+    v->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+
+    QPointer<QDialog> guard(&dlg);
+    auto reload = [this, repo, list, diff, guard, apply, pop, drop] {
+        m_git->run(repo, {QStringLiteral("stash"), QStringLiteral("list"), QStringLiteral("--format=%gd%x1f%s%x1f%cr")},
+                   [list, diff, guard, apply, pop, drop](const GitResult &r) {
+                       if (!guard)
+                           return;
+                       list->clear();
+                       for (const QString &l : r.outText().split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+                           const QStringList f = l.split(QChar(0x1f));
+                           if (f.size() < 3)
+                               continue;
+                           auto *it = new QListWidgetItem(f[1] + QStringLiteral("\n") + f[2]);
+                           it->setData(Qt::UserRole, f[0]);
+                           it->setToolTip(f[0]);
+                           list->addItem(it);
+                       }
+                       const bool any = list->count() > 0;
+                       for (QPushButton *b : {apply, pop, drop})
+                           b->setEnabled(any);
+                       if (any)
+                           list->setCurrentRow(0);
+                       else
+                           diff->setMessage(QObject::tr("No stashes"));
+                   });
+    };
+    connect(list, &QListWidget::currentItemChanged, &dlg, [this, repo, diff, guard](QListWidgetItem *it) {
+        if (!it)
+            return;
+        m_git->run(repo, {QStringLiteral("stash"), QStringLiteral("show"), QStringLiteral("-p"), QStringLiteral("--include-untracked"),
+                          QStringLiteral("--no-color"), QStringLiteral("--no-ext-diff"), it->data(Qt::UserRole).toString()},
+                   [diff, guard](const GitResult &r) {
+                       if (!guard)
+                           return;
+                       if (r.ok() && !r.out.isEmpty())
+                           diff->setDiff(r.outText());
+                       else
+                           diff->setMessage(r.ok() ? tr("No changes") : r.errorText());
+                   });
+    });
+    auto current = [list] { return list->currentItem() ? list->currentItem()->data(Qt::UserRole).toString() : QString(); };
+    connect(apply, &QPushButton::clicked, &dlg, [this, repo, current, reload] {
+        if (const QString ref = current(); !ref.isEmpty())
+            runOp(tr("Applying %1").arg(ref), repo, {QStringLiteral("stash"), QStringLiteral("apply"), ref}, reload);
+    });
+    connect(pop, &QPushButton::clicked, &dlg, [this, repo, current, reload] {
+        if (const QString ref = current(); !ref.isEmpty())
+            runOp(tr("Restoring %1").arg(ref), repo, {QStringLiteral("stash"), QStringLiteral("pop"), ref}, reload);
+    });
+    connect(drop, &QPushButton::clicked, &dlg, [this, repo, current, reload, &dlg] {
+        const QString ref = current();
+        if (ref.isEmpty()
+            || QMessageBox::warning(&dlg, tr("Drop stash"), tr("Drop %1? Its changes will be lost.").arg(ref),
+                                    QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
+                   != QMessageBox::Yes)
+            return;
+        runOp(tr("Dropping %1").arg(ref), repo, {QStringLiteral("stash"), QStringLiteral("drop"), ref}, reload);
+    });
+    reload();
+    dlg.exec();
+}
+
+namespace {
+struct Editor
+{
+    QString name;
+    QString path;
+};
+
+// Editors found on this machine, most popular first.
+QList<Editor> detectEditors()
+{
+    QList<Editor> found;
+    auto add = [&found](const QString &name, const QStringList &paths, const QStringList &commands) {
+        for (const QString &p : paths)
+            if (!p.isEmpty() && QFileInfo(p).isFile()) {
+                found.append({name, QDir::toNativeSeparators(p)});
+                return;
+            }
+        for (const QString &c : commands)
+            if (const QString p = QStandardPaths::findExecutable(c); !p.isEmpty()) {
+                found.append({name, QDir::toNativeSeparators(p)});
+                return;
+            }
+    };
+#ifdef Q_OS_WIN
+    const QString local = qEnvironmentVariable("LOCALAPPDATA");
+    const QString pf = qEnvironmentVariable("ProgramFiles");
+    const QString pf86 = qEnvironmentVariable("ProgramFiles(x86)");
+    add(QStringLiteral("Visual Studio Code"),
+        {local + QStringLiteral("/Programs/Microsoft VS Code/Code.exe"), pf + QStringLiteral("/Microsoft VS Code/Code.exe")},
+        {QStringLiteral("code")});
+    add(QStringLiteral("Cursor"), {local + QStringLiteral("/Programs/cursor/Cursor.exe")}, {QStringLiteral("cursor")});
+    add(QStringLiteral("Zed"), {local + QStringLiteral("/Programs/Zed/Zed.exe")}, {});
+    add(QStringLiteral("Sublime Text"), {pf + QStringLiteral("/Sublime Text/sublime_text.exe"), pf + QStringLiteral("/Sublime Text 3/sublime_text.exe")},
+        {QStringLiteral("subl")});
+    add(QStringLiteral("Notepad++"), {pf + QStringLiteral("/Notepad++/notepad++.exe"), pf86 + QStringLiteral("/Notepad++/notepad++.exe")}, {});
+#else
+    add(QStringLiteral("Visual Studio Code"), {}, {QStringLiteral("code")});
+    add(QStringLiteral("VSCodium"), {}, {QStringLiteral("codium")});
+    add(QStringLiteral("Cursor"), {}, {QStringLiteral("cursor")});
+    add(QStringLiteral("Zed"), {}, {QStringLiteral("zed"), QStringLiteral("zeditor")});
+    add(QStringLiteral("Sublime Text"), {}, {QStringLiteral("subl")});
+    add(QStringLiteral("Kate"), {}, {QStringLiteral("kate")});
+    add(QStringLiteral("gedit"), {}, {QStringLiteral("gedit"), QStringLiteral("gnome-text-editor")});
+#endif
+    return found;
+}
+} // namespace
+
+// Lets the user pick the external editor; returns false when cancelled.
+bool MainWindow::chooseEditor()
+{
+    const QList<Editor> editors = detectEditors();
+    const QString current = QSettings().value(QStringLiteral("externalEditor")).toString();
+    QStringList items;
+    int selected = 0;
+    for (const Editor &e : editors) {
+        if (QDir::toNativeSeparators(current) == e.path)
+            selected = int(items.size());
+        items << e.name;
+    }
+    const QString browse = tr("Other program…");
+    if (!current.isEmpty() && !std::any_of(editors.begin(), editors.end(), [&](const Editor &e) { return e.path == QDir::toNativeSeparators(current); })) {
+        selected = int(items.size());
+        items << QFileInfo(current).fileName();
+    }
+    items << browse;
+    bool ok = false;
+    const QString pick = QInputDialog::getItem(this, tr("External editor"), tr("Open files and repositories with:"), items, selected, false, &ok);
+    if (!ok)
+        return false;
+    QString path;
+    for (const Editor &e : editors)
+        if (e.name == pick)
+            path = e.path;
+    if (pick == browse) {
+#ifdef Q_OS_WIN
+        const QString filter = tr("Programs (*.exe *.cmd *.bat)");
+#else
+        const QString filter;
+#endif
+        path = QFileDialog::getOpenFileName(this, tr("Choose an editor"), QString(), filter);
+        if (path.isEmpty())
+            return false;
+    } else if (path.isEmpty()) {
+        path = current; // kept the custom program
+    }
+    QSettings().setValue(QStringLiteral("externalEditor"), path);
+    return true;
+}
+
+void MainWindow::openInEditor(const QString &path)
+{
+    const QString target = path.isEmpty() ? m_repo : path;
+    if (target.isEmpty())
+        return;
+    QString editor = QSettings().value(QStringLiteral("externalEditor")).toString();
+    if (editor.isEmpty() || !QFileInfo(editor).isFile()) {
+        if (!chooseEditor())
+            return;
+        editor = QSettings().value(QStringLiteral("externalEditor")).toString();
+    }
+    // VS Code-style launchers (bin/code.cmd) open a console; start the real program instead.
+    const QFileInfo fi(editor);
+    if (fi.suffix().compare(QLatin1String("cmd"), Qt::CaseInsensitive) == 0 && fi.dir().dirName() == QLatin1String("bin")) {
+        QDir up = fi.dir();
+        up.cdUp();
+        const QStringList exes = up.entryList({QStringLiteral("*.exe")}, QDir::Files);
+        for (const QString &exe : exes)
+            if (exe.compare(fi.completeBaseName() + QStringLiteral(".exe"), Qt::CaseInsensitive) == 0
+                || (fi.completeBaseName() == QLatin1String("code") && exe == QLatin1String("Code.exe"))) {
+                editor = up.filePath(exe);
+                break;
+            }
+    }
+    bool started = false;
+#ifdef Q_OS_WIN
+    const QString suffix = QFileInfo(editor).suffix().toLower();
+    if (suffix == QLatin1String("cmd") || suffix == QLatin1String("bat"))
+        started = QProcess::startDetached(QStringLiteral("cmd.exe"), {QStringLiteral("/c"), QDir::toNativeSeparators(editor),
+                                                                     QDir::toNativeSeparators(target)});
+    else
+#endif
+        started = QProcess::startDetached(editor, {QDir::toNativeSeparators(target)});
+    if (!started)
+        showError(tr("External editor"), tr("Could not start %1.").arg(QDir::toNativeSeparators(editor)));
+}
+
+// ───────────────────────────── history editing ─────────────────────────────
+
+void MainWindow::applyHistoryFilter()
+{
+    const QString text = m_historySearch->text().trimmed();
+    const QStringList words = text.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    for (int i = 0; i < m_historyList->count(); ++i) {
+        QListWidgetItem *it = m_historyList->item(i);
+        bool match = true;
+        for (const QString &w : words) {
+            if (!it->text().contains(w, Qt::CaseInsensitive) && !it->data(CommitDelegate::AuthorRole).toString().contains(w, Qt::CaseInsensitive)
+                && !it->data(CommitDelegate::ShaRole).toString().startsWith(w, Qt::CaseInsensitive)
+                && !it->toolTip().contains(w, Qt::CaseInsensitive)) {
+                match = false;
+                break;
+            }
+        }
+        it->setHidden(!match);
+    }
+    // Reordering needs every commit in sight.
+    m_historyList->setDragEnabled(words.isEmpty());
+}
+
+namespace {
+QString shellQuote(const QString &s)
+{
+    QString q = s;
+    q.replace(QLatin1Char('\''), QLatin1String("'\\''"));
+    return QLatin1Char('\'') + q + QLatin1Char('\'');
+}
+} // namespace
+
+void MainWindow::onHistoryRowsMoved()
+{
+    QStringList order;
+    for (int i = 0; i < m_historyList->count(); ++i)
+        order << m_historyList->item(i)->data(CommitDelegate::ShaRole).toString();
+    reorderCommits(order);
+}
+
+void MainWindow::reorderCommits(const QStringList &newOrder)
+{
+    auto restore = [this] {
+        m_historyKey.clear();
+        loadHistory();
+    };
+    if (newOrder.size() != m_commits.size()) {
+        restore();
+        return;
+    }
+    int deepest = -1;
+    for (int i = 0; i < newOrder.size(); ++i)
+        if (newOrder[i] != m_commits[i].sha)
+            deepest = i;
+    if (deepest < 0)
+        return;
+    QStringList todo;
+    for (int k = deepest; k >= 0; --k)
+        todo << QStringLiteral("pick ") + newOrder[k];
+    rewriteHistory(tr("Reordering commits"), deepest, todo);
+}
+
+void MainWindow::squashCommits(const QStringList &shas)
+{
+    QList<int> idx;
+    for (const QString &s : shas)
+        for (int i = 0; i < m_commits.size(); ++i)
+            if (m_commits[i].sha == s)
+                idx << i;
+    if (idx.size() < 2)
+        return;
+    std::sort(idx.begin(), idx.end(), std::greater<int>()); // oldest first
+    QStringList ordered;
+    for (int i : idx)
+        ordered << m_commits[i].sha;
+    const QString repo = m_repo;
+    // Full messages, oldest first, to start the squashed message from.
+    m_git->run(repo, QStringList{QStringLiteral("show"), QStringLiteral("-s"), QStringLiteral("--no-walk=unsorted"), QStringLiteral("--format=%B%x1e")} + ordered,
+               [this, repo, idx, ordered](const GitResult &r) {
+                   if (repo != m_repo)
+                       return;
+                   QStringList msgs;
+                   for (const QString &m : r.outText().split(QChar(0x1e)))
+                       if (const QString t = m.trimmed(); !t.isEmpty())
+                           msgs << t;
+                   const QString first = msgs.value(0);
+                   QString summary = first.section(QLatin1Char('\n'), 0, 0);
+                   QStringList rest;
+                   if (const QString body = first.section(QLatin1Char('\n'), 1).trimmed(); !body.isEmpty())
+                       rest << body;
+                   rest += msgs.mid(1);
+
+                   QDialog dlg(this);
+                   dlg.setObjectName(QStringLiteral("squashDialog"));
+                   dlg.setWindowTitle(tr("Squash %n commits", nullptr, int(idx.size())));
+                   dlg.setMinimumWidth(480);
+                   auto *v = new QVBoxLayout(&dlg);
+                   auto *intro = new QLabel(tr("The %n selected commits become one commit with this message:", nullptr, int(idx.size())));
+                   intro->setWordWrap(true);
+                   v->addWidget(intro);
+                   auto *sum = new QLineEdit(summary);
+                   sum->setObjectName(QStringLiteral("squashSummary"));
+                   v->addWidget(sum);
+                   auto *desc = new QPlainTextEdit(rest.join(QStringLiteral("\n\n")));
+                   desc->setObjectName(QStringLiteral("squashDescription"));
+                   v->addWidget(desc, 1);
+                   auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+                   buttons->button(QDialogButtonBox::Ok)->setText(tr("Squash"));
+                   v->addWidget(buttons);
+                   connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+                   connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+                   connect(sum, &QLineEdit::textChanged, buttons, [buttons](const QString &t) {
+                       buttons->button(QDialogButtonBox::Ok)->setEnabled(!t.trimmed().isEmpty());
+                   });
+                   if (dlg.exec() != QDialog::Accepted || m_gitDir.isEmpty())
+                       return;
+                   QString message = sum->text().trimmed();
+                   if (const QString d = desc->toPlainText().trimmed(); !d.isEmpty())
+                       message += QStringLiteral("\n\n") + d;
+                   const QString msgFile = QDir(m_gitDir).filePath(QStringLiteral("GITDESK_SQUASH_MSG"));
+                   QFile f(msgFile);
+                   if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                       showError(tr("Squash commits"), f.errorString());
+                       return;
+                   }
+                   f.write(message.toUtf8() + '\n');
+                   f.close();
+
+                   const int oldest = idx.first();
+                   QStringList todo{QStringLiteral("pick ") + ordered.first()};
+                   for (int k = 1; k < ordered.size(); ++k)
+                       todo << QStringLiteral("fixup ") + ordered[k];
+                   todo << QStringLiteral("exec git commit --amend -q --no-verify -F ") + shellQuote(QDir::fromNativeSeparators(msgFile));
+                   for (int i = oldest - 1; i >= 0; --i)
+                       if (!idx.contains(i))
+                           todo << QStringLiteral("pick ") + m_commits[i].sha;
+                   rewriteHistory(tr("Squashing %n commits", nullptr, int(idx.size())), oldest, todo);
+               });
+}
+
+// Runs an interactive rebase with a ready-made todo list, starting below m_commits[oldestIndex].
+void MainWindow::rewriteHistory(const QString &label, int oldestIndex, const QStringList &todo)
+{
+    auto restore = [this] {
+        m_historyKey.clear();
+        loadHistory();
+    };
+    if (oldestIndex < 0 || oldestIndex >= m_commits.size() || m_gitDir.isEmpty()) {
+        restore();
+        return;
+    }
+    if (m_operation != Operation::None) {
+        showError(label, tr("Finish or abort the current merge, rebase or cherry-pick first."));
+        restore();
+        return;
+    }
+    const QString repo = m_repo;
+    const QString oldest = m_commits[oldestIndex].sha;
+    const bool pushed = m_hasUpstream && oldestIndex >= m_ahead;
+    m_git->run(repo, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("-q"), oldest + QStringLiteral("^")},
+               [this, repo, label, todo, pushed, restore](const GitResult &parent) {
+                   if (repo != m_repo)
+                       return;
+                   const QString base = parent.ok() ? parent.outText().trimmed() : QString();
+                   const QString range = base.isEmpty() ? QStringLiteral("HEAD") : base + QStringLiteral("..HEAD");
+                   m_git->run(repo, {QStringLiteral("rev-list"), QStringLiteral("--merges"), range},
+                              [this, repo, label, todo, pushed, restore, base](const GitResult &merges) {
+                                  if (repo != m_repo)
+                                      return;
+                                  if (!merges.outText().trimmed().isEmpty()) {
+                                      showError(label, tr("These commits include a merge, which cannot be rewritten here."));
+                                      restore();
+                                      return;
+                                  }
+                                  if (pushed
+                                      && QMessageBox::warning(this, label,
+                                                              tr("Some of these commits are already on %1. After rewriting them "
+                                                                 "you will need to force push.\n\nContinue?")
+                                                                  .arg(remoteName()),
+                                                              QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
+                                             != QMessageBox::Yes) {
+                                      restore();
+                                      return;
+                                  }
+                                  const QString todoFile = QDir(m_gitDir).filePath(QStringLiteral("GITDESK_REBASE_TODO"));
+                                  QFile f(todoFile);
+                                  if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                                      showError(label, f.errorString());
+                                      restore();
+                                      return;
+                                  }
+                                  f.write(todo.join(QLatin1Char('\n')).toUtf8() + '\n');
+                                  f.close();
+                                  m_historyKey.clear(); // the list is rebuilt whatever happens
+                                  runOp(label, repo,
+                                        {QStringLiteral("-c"),
+                                         QStringLiteral("sequence.editor=cp ") + shellQuote(QDir::fromNativeSeparators(todoFile)),
+                                         QStringLiteral("-c"), QStringLiteral("core.editor=true"),
+                                         QStringLiteral("rebase"), QStringLiteral("-i"), QStringLiteral("--autostash"),
+                                         base.isEmpty() ? QStringLiteral("--root") : base});
+                              });
+               });
 }

@@ -42,4 +42,7 @@ QVector<CommitInfo> log(const QByteArray &raw);        // see MainWindow::loadHi
 QString relativeTime(const QString &isoDate);
 // Patch with only the picked lines of a one-file `git diff HEAD` (line indexes in `excluded` are left out).
 QByteArray partialPatch(const QString &diff, const QSet<int> &excluded, QString *error = nullptr);
+// Patch that, applied in reverse to the working tree (git apply -R --recount), undoes only the
+// changed lines of `diff` listed in `chosen` (indexes of diff lines); other changes stay.
+QByteArray discardPatch(const QString &diff, const QSet<int> &chosen);
 } // namespace GitParse

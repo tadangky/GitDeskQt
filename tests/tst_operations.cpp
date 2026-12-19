@@ -8,6 +8,7 @@
 // The watcher also checks every dialog it sees for clipped text (a button or label narrower than its
 // text) and saves a screenshot of it in the folder printed at start-up.
 
+#include "DiffView.h"
 #include "GitRunner.h"
 #include "MainWindow.h"
 #include "Theme.h"
@@ -28,6 +29,7 @@
 #include <QPlainTextEdit>
 #include <QProcess>
 #include <QPushButton>
+#include <QRadioButton>
 #include <QSettings>
 #include <QStyleFactory>
 #include <QTabWidget>
@@ -65,6 +67,20 @@ private slots:
     void dialogsAndWindowLayout();
     void clippingCheckWorks();
     void switchingRepositoryClearsTheOldOne();
+    void switchBranchLeavesChanges();
+    void switchBranchBringsChanges();
+    void stashManager();
+    void renameBranchOnRemote();
+    void deleteBranchOnRemote();
+    void discardSelectedLines();
+    void diffOptions();
+    void externalEditor();
+    void squashCommits();
+    void reorderCommitsByDragging();
+    void squashMerge();
+    void historyFilter();
+    void lfsAndSubmoduleDiffs();
+    void noClippedTextInDialogs();
 
 private:
     using Handler = std::function<void(QWidget *)>;
@@ -605,8 +621,14 @@ void OperationsTest::deleteUnmergedBranch()
     m_w->refresh();
     QVERIFY(waitIdle());
     QTRY_VERIFY_WITH_TIMEOUT(m_w->m_localBranches.contains(QStringLiteral("scratch")), 5000);
-    expect(QStringLiteral("branch to delete"), chooseInInput(QStringLiteral("scratch")));
-    expect(QStringLiteral("delete confirmation"), clickMessageBox(QMessageBox::Yes));
+    expect(QStringLiteral("delete branch dialog"), [](QWidget *w) {
+        auto *combo = w->findChild<QComboBox *>();
+        QVERIFY(combo);
+        combo->setCurrentText(QStringLiteral("scratch"));
+        QCOMPARE(combo->currentText(), QStringLiteral("scratch"));
+        QVERIFY(!w->findChild<QCheckBox *>()->isVisible()); // never pushed: nothing to delete on origin
+        qobject_cast<QDialog *>(w)->accept();
+    });
     expect(QStringLiteral("not merged warning"), clickMessageBox(QMessageBox::Yes));
     m_w->deleteBranch();
     QVERIFY(waitIdle());
@@ -884,6 +906,429 @@ void OperationsTest::switchingRepositoryClearsTheOldOne()
     QVERIFY(m_w->m_changes.isEmpty());
     QCOMPARE(m_w->m_selectAll->text(), QStringLiteral("0 changed files"));
     QCOMPARE(m_w->m_tabs->tabText(0), QStringLiteral("Changes"));
+}
+
+
+// ───────────────────────────── GitHub Desktop parity ─────────────────────────────
+
+namespace {
+QStringList lines(const QString &s)
+{
+    return s.split(QLatin1Char('\n'));
+}
+} // namespace
+
+void OperationsTest::switchBranchLeavesChanges()
+{
+    git(m_repo, {QStringLiteral("branch"), QStringLiteral("other")});
+    write(m_repo, QStringLiteral("a.txt"), "work in progress\n");
+    write(m_repo, QStringLiteral("wip.txt"), "new\n");
+    QVERIFY(waitChanges(2));
+    expect(QStringLiteral("switch branch question"), [](QWidget *w) {
+        const auto radios = w->findChildren<QRadioButton *>();
+        QCOMPARE(radios.size(), 2);
+        QVERIFY(radios[0]->isChecked()); // "leave my changes" is the default
+        QVERIFY(radios[0]->text().contains(QStringLiteral("main")));
+        qobject_cast<QDialog *>(w)->accept();
+    });
+    m_w->switchBranch(QStringLiteral("other"));
+    QVERIFY(waitIdle());
+    QTRY_COMPARE_WITH_TIMEOUT(m_w->m_branch, QStringLiteral("other"), 5000);
+    QVERIFY(git(m_repo, {QStringLiteral("status"), QStringLiteral("--porcelain")}).isEmpty());
+    QVERIFY(git(m_repo, {QStringLiteral("stash"), QStringLiteral("list")}).contains(QStringLiteral("changes left on main")));
+
+    // Back on main: offered back.
+    expect(QStringLiteral("restore left changes"), clickMessageBox(QMessageBox::Yes));
+    m_w->switchBranch(QStringLiteral("main"));
+    QVERIFY(waitIdle());
+    QTRY_VERIFY_WITH_TIMEOUT(git(m_repo, {QStringLiteral("stash"), QStringLiteral("list")}).isEmpty(), 10000);
+    QVERIFY(waitIdle());
+    QCOMPARE(read(m_repo, QStringLiteral("a.txt")), QByteArray("work in progress\n"));
+    QVERIFY(QFile::exists(m_repo + QStringLiteral("/wip.txt")));
+}
+
+void OperationsTest::switchBranchBringsChanges()
+{
+    git(m_repo, {QStringLiteral("branch"), QStringLiteral("other")});
+    write(m_repo, QStringLiteral("a.txt"), "carried\n");
+    QVERIFY(waitChanges(1));
+    expect(QStringLiteral("switch branch question"), [](QWidget *w) {
+        w->findChildren<QRadioButton *>().at(1)->setChecked(true);
+        qobject_cast<QDialog *>(w)->accept();
+    });
+    m_w->switchBranch(QStringLiteral("other"));
+    QVERIFY(waitIdle());
+    QTRY_COMPARE_WITH_TIMEOUT(m_w->m_branch, QStringLiteral("other"), 5000);
+    QCOMPARE(read(m_repo, QStringLiteral("a.txt")), QByteArray("carried\n"));
+    QVERIFY(git(m_repo, {QStringLiteral("stash"), QStringLiteral("list")}).isEmpty());
+
+    // Cancel leaves everything as it was.
+    expect(QStringLiteral("switch branch question"), rejectDialog());
+    m_w->switchBranch(QStringLiteral("main"));
+    QVERIFY(waitIdle());
+    QCOMPARE(m_w->m_branch, QStringLiteral("other"));
+}
+
+void OperationsTest::stashManager()
+{
+    write(m_repo, QStringLiteral("a.txt"), "first stash\n");
+    git(m_repo, {QStringLiteral("stash"), QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("-m"), QStringLiteral("older")});
+    write(m_repo, QStringLiteral("a.txt"), "second stash\n");
+    git(m_repo, {QStringLiteral("stash"), QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("-m"), QStringLiteral("newer")});
+    m_w->refresh();
+    QVERIFY(waitIdle());
+
+    // Restore the older one: applied and removed, the newer one stays.
+    expect(QStringLiteral("stashes dialog"), [this](QWidget *w) {
+        auto *list = w->findChild<QListWidget *>(QStringLiteral("stashList"));
+        QVERIFY(list);
+        QTRY_COMPARE_WITH_TIMEOUT(list->count(), 2, 10000);
+        QVERIFY(list->item(0)->text().contains(QStringLiteral("newer")));
+        auto *view = w->findChild<QPlainTextEdit *>();
+        QTRY_VERIFY_WITH_TIMEOUT(view && view->toPlainText().contains(QStringLiteral("second stash")), 10000);
+        shot(w, QStringLiteral("stashes"));
+        list->setCurrentRow(1);
+        for (QPushButton *b : w->findChildren<QPushButton *>())
+            if (b->text() == QStringLiteral("Restore"))
+                b->click();
+        QTRY_COMPARE_WITH_TIMEOUT(list->count(), 1, 10000);
+        qobject_cast<QDialog *>(w)->reject();
+    });
+    m_w->showStashes();
+    QVERIFY(waitIdle());
+    QCOMPARE(read(m_repo, QStringLiteral("a.txt")), QByteArray("first stash\n"));
+    QCOMPARE(lines(git(m_repo, {QStringLiteral("stash"), QStringLiteral("list")})).size(), 1);
+
+    // Drop the other one, after confirming.
+    expect(QStringLiteral("stashes dialog"), [](QWidget *w) {
+        auto *list = w->findChild<QListWidget *>(QStringLiteral("stashList"));
+        QTRY_COMPARE_WITH_TIMEOUT(list->count(), 1, 10000);
+        for (QPushButton *b : w->findChildren<QPushButton *>())
+            if (b->text() == QStringLiteral("Drop…"))
+                b->click();
+        QTRY_COMPARE_WITH_TIMEOUT(list->count(), 0, 10000);
+        qobject_cast<QDialog *>(w)->reject();
+    });
+    expect(QStringLiteral("drop confirmation"), clickMessageBox(QMessageBox::Yes));
+    m_w->showStashes();
+    QVERIFY(waitIdle());
+    QVERIFY(git(m_repo, {QStringLiteral("stash"), QStringLiteral("list")}).isEmpty());
+}
+
+void OperationsTest::renameBranchOnRemote()
+{
+    git(m_repo, {QStringLiteral("switch"), QStringLiteral("-q"), QStringLiteral("-c"), QStringLiteral("feat")});
+    git(m_repo, {QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("-u"), QStringLiteral("origin"), QStringLiteral("feat")});
+    m_w->refresh();
+    QVERIFY(waitIdle());
+    QTRY_VERIFY_WITH_TIMEOUT(m_w->m_branch == QStringLiteral("feat") && m_w->m_hasUpstream, 5000);
+    expect(QStringLiteral("rename dialog"), [](QWidget *w) {
+        w->findChild<QLineEdit *>()->setText(QStringLiteral("feat-renamed"));
+        QCheckBox *remote = w->findChild<QCheckBox *>();
+        QVERIFY(remote && remote->isVisible() && remote->isChecked());
+        qobject_cast<QDialog *>(w)->accept();
+    });
+    m_w->renameBranch();
+    QTRY_VERIFY_WITH_TIMEOUT(!git(m_remote, {QStringLiteral("branch"), QStringLiteral("--list"), QStringLiteral("feat")}).contains(QStringLiteral("feat")), 15000);
+    QVERIFY(waitIdle());
+    QCOMPARE(m_w->m_branch, QStringLiteral("feat-renamed"));
+    QVERIFY(git(m_remote, {QStringLiteral("branch"), QStringLiteral("--list"), QStringLiteral("feat-renamed")}).contains(QStringLiteral("feat-renamed")));
+    QCOMPARE(git(m_repo, {QStringLiteral("rev-parse"), QStringLiteral("--abbrev-ref"), QStringLiteral("@{u}")}), QStringLiteral("origin/feat-renamed"));
+}
+
+void OperationsTest::deleteBranchOnRemote()
+{
+    git(m_repo, {QStringLiteral("branch"), QStringLiteral("gone")});
+    git(m_repo, {QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("-u"), QStringLiteral("origin"), QStringLiteral("gone")});
+    m_w->refresh();
+    QVERIFY(waitIdle());
+    QTRY_VERIFY_WITH_TIMEOUT(m_w->m_localBranches.contains(QStringLiteral("gone")), 5000);
+    expect(QStringLiteral("delete branch dialog"), [](QWidget *w) {
+        auto *combo = w->findChild<QComboBox *>();
+        combo->setCurrentText(QStringLiteral("gone"));
+        QCheckBox *remote = w->findChild<QCheckBox *>();
+        QVERIFY(remote && remote->isVisible() && !remote->isChecked());
+        QVERIFY(remote->text().contains(QStringLiteral("origin")));
+        remote->setChecked(true);
+        qobject_cast<QDialog *>(w)->accept();
+    });
+    m_w->deleteBranch();
+    QTRY_VERIFY_WITH_TIMEOUT(git(m_remote, {QStringLiteral("branch"), QStringLiteral("--list"), QStringLiteral("gone")}).isEmpty(), 15000);
+    QVERIFY(waitIdle());
+    QVERIFY(git(m_repo, {QStringLiteral("branch"), QStringLiteral("--list"), QStringLiteral("gone")}).isEmpty());
+}
+
+void OperationsTest::discardSelectedLines()
+{
+    write(m_repo, QStringLiteral("a.txt"), "one\nTWO\nthree\nfour\nfive\nsix\n");
+    QVERIFY(waitChanges(1));
+    m_w->m_tabs->setCurrentIndex(0);
+    m_w->m_changesList->setCurrentItem(changeItem(QStringLiteral("a.txt")));
+    auto indexesOf = [this](const QStringList &wanted) {
+        QSet<int> s;
+        const QStringList l = lines(m_w->m_diffRaw);
+        for (int i = 0; i < l.size(); ++i)
+            if (wanted.contains(l[i]))
+                s.insert(i);
+        return s;
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(m_w->m_diffRaw.contains(QStringLiteral("+six")), 10000);
+
+    // An added line only.
+    expect(QStringLiteral("discard lines confirmation"), clickMessageBox(QMessageBox::Yes));
+    m_w->discardLines(indexesOf({QStringLiteral("+six")}));
+    QVERIFY(waitIdle());
+    QCOMPARE(read(m_repo, QStringLiteral("a.txt")), QByteArray("one\nTWO\nthree\nfour\nfive\n"));
+
+    // A changed line; another change stays.
+    write(m_repo, QStringLiteral("a.txt"), "one\nTWO\nthree\nfour\nFIVE\n");
+    m_w->refresh();
+    QTRY_VERIFY_WITH_TIMEOUT(m_w->m_diffRaw.contains(QStringLiteral("+FIVE")), 10000);
+    expect(QStringLiteral("discard lines confirmation"), clickMessageBox(QMessageBox::Yes));
+    m_w->discardLines(indexesOf({QStringLiteral("-two"), QStringLiteral("+TWO")}));
+    QVERIFY(waitIdle());
+    QCOMPARE(read(m_repo, QStringLiteral("a.txt")), QByteArray("one\ntwo\nthree\nfour\nFIVE\n"));
+
+    // Removed lines come back.
+    write(m_repo, QStringLiteral("a.txt"), "one\nfive\n");
+    m_w->refresh();
+    QTRY_VERIFY_WITH_TIMEOUT(m_w->m_diffRaw.contains(QStringLiteral("-three")), 10000);
+    expect(QStringLiteral("discard lines confirmation"), clickMessageBox(QMessageBox::Yes));
+    m_w->discardLines(indexesOf({QStringLiteral("-three")}));
+    QVERIFY(waitIdle());
+    QCOMPARE(read(m_repo, QStringLiteral("a.txt")), QByteArray("one\nthree\nfive\n"));
+
+    // Answering No changes nothing.
+    QTRY_VERIFY_WITH_TIMEOUT(m_w->m_diffRaw.contains(QStringLiteral("-two")), 10000);
+    expect(QStringLiteral("discard lines confirmation"), clickMessageBox(QMessageBox::No));
+    m_w->discardLines(indexesOf({QStringLiteral("-two")}));
+    QVERIFY(waitIdle());
+    QCOMPARE(read(m_repo, QStringLiteral("a.txt")), QByteArray("one\nthree\nfive\n"));
+}
+
+void OperationsTest::diffOptions()
+{
+    QByteArray big;
+    for (int i = 1; i <= 40; ++i)
+        big += "line" + QByteArray::number(i) + "\n";
+    commitFile(m_repo, QStringLiteral("big.txt"), big, QStringLiteral("Big file"));
+    QByteArray changed = big;
+    changed.replace("line20\n", "LINE20\n");
+    changed.replace("line1\n", "line1  \n"); // whitespace only
+    write(m_repo, QStringLiteral("big.txt"), changed);
+    QVERIFY(waitChanges(1));
+    m_w->m_tabs->setCurrentIndex(0);
+    m_w->m_changesList->setCurrentItem(changeItem(QStringLiteral("big.txt")));
+    auto *view = m_w->m_diff->findChild<QPlainTextEdit *>();
+    QVERIFY(view);
+    QTRY_VERIFY_WITH_TIMEOUT(view->toPlainText().contains(QStringLiteral("LINE20")), 10000);
+    QVERIFY(view->toPlainText().contains(QStringLiteral("line1  ")));
+    QVERIFY(!view->toPlainText().contains(QStringLiteral("line40")));
+
+    // Whitespace hidden: the change on line 1 is gone, so it is no longer shown at all.
+    QSettings().setValue(QStringLiteral("diffIgnoreWhitespace"), true);
+    emit m_w->m_diff->optionsChanged();
+    QTRY_VERIFY_WITH_TIMEOUT(!view->toPlainText().contains(QStringLiteral("line1  ")), 10000);
+    QVERIFY(view->toPlainText().contains(QStringLiteral("LINE20")));
+    QVERIFY(m_w->m_diffRaw.isEmpty()); // so lines cannot be picked against a different text
+
+    // The whole file as context.
+    QSettings().setValue(QStringLiteral("diffContext"), 0);
+    emit m_w->m_diff->optionsChanged();
+    QTRY_VERIFY_WITH_TIMEOUT(view->toPlainText().contains(QStringLiteral("line40")), 10000);
+
+    QSettings().setValue(QStringLiteral("diffIgnoreWhitespace"), false);
+    QSettings().setValue(QStringLiteral("diffContext"), 3);
+    emit m_w->m_diff->optionsChanged();
+    QTRY_VERIFY_WITH_TIMEOUT(!view->toPlainText().contains(QStringLiteral("line40")), 10000);
+    QTRY_VERIFY_WITH_TIMEOUT(!m_w->m_diffRaw.isEmpty(), 10000);
+}
+
+void OperationsTest::externalEditor()
+{
+#ifdef Q_OS_WIN
+    const QString out = m_tmp.path() + QStringLiteral("/case%1/editor-args.txt").arg(m_caseNo);
+    const QString script = m_tmp.path() + QStringLiteral("/case%1/fake editor.cmd").arg(m_caseNo);
+    QFile f(script);
+    QVERIFY(f.open(QIODevice::WriteOnly));
+    f.write("@echo %~1> \"" + QDir::toNativeSeparators(out).toLocal8Bit() + "\"\r\n");
+    f.close();
+    QSettings().setValue(QStringLiteral("externalEditor"), script);
+    m_w->openInEditor();
+    auto args = [out] {
+        QFile r(out);
+        return r.open(QIODevice::ReadOnly) ? QString::fromLocal8Bit(r.readAll()).trimmed() : QString();
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(!args().isEmpty(), 10000);
+    QCOMPARE(QDir(args()), QDir(m_repo));
+#endif
+    // Without a usable editor it asks which one to use.
+    QSettings().setValue(QStringLiteral("externalEditor"), QStringLiteral("C:/no/such/editor.exe"));
+    expect(QStringLiteral("choose editor"), rejectDialog());
+    m_w->openInEditor();
+    QVERIFY(waitIdle());
+    QSettings().remove(QStringLiteral("externalEditor"));
+}
+
+void OperationsTest::squashCommits()
+{
+    commitFile(m_repo, QStringLiteral("c1.txt"), "1\n", QStringLiteral("C1"));
+    commitFile(m_repo, QStringLiteral("c2.txt"), "2\n", QStringLiteral("C2"));
+    commitFile(m_repo, QStringLiteral("c3.txt"), "3\n", QStringLiteral("C3\n\nBody of three"));
+    m_w->refresh();
+    QVERIFY(waitIdle());
+    QTRY_COMPARE_WITH_TIMEOUT(m_w->m_commits.size(), 4, 10000);
+    QTRY_COMPARE_WITH_TIMEOUT(m_w->m_ahead, 3, 10000);
+    write(m_repo, QStringLiteral("dirty.txt"), "kept aside\n"); // --autostash keeps it
+
+    // C1 and C3 (not next to each other) become one commit; C2 stays after it.
+    m_w->m_tabs->setCurrentIndex(1);
+    QVERIFY(waitChanges(1));
+    QVERIFY(waitIdle());
+    m_w->m_historyList->clearSelection();
+    m_w->m_historyList->item(0)->setSelected(true);
+    m_w->m_historyList->item(2)->setSelected(true);
+    QCOMPARE(m_w->m_historyList->selectedItems().size(), 2);
+    const QRect r = m_w->m_historyList->visualItemRect(m_w->m_historyList->item(0));
+    expect(QStringLiteral("history menu"), triggerMenu(QStringLiteral("Squash 2 commits…")));
+    expect(QStringLiteral("squash message"), [](QWidget *w) {
+        auto *sum = w->findChild<QLineEdit *>(QStringLiteral("squashSummary"));
+        auto *desc = w->findChild<QPlainTextEdit *>(QStringLiteral("squashDescription"));
+        QVERIFY(sum && desc);
+        QCOMPARE(sum->text(), QStringLiteral("C1"));
+        QVERIFY(desc->toPlainText().contains(QStringLiteral("Body of three")));
+        sum->setText(QStringLiteral("C1 and C3"));
+        qobject_cast<QDialog *>(w)->accept();
+    });
+    m_w->historyContextMenu(r.center());
+    QTRY_COMPARE_WITH_TIMEOUT(git(m_repo, {QStringLiteral("log"), QStringLiteral("--format=%s")}),
+                              QStringLiteral("C2\nC1 and C3\nInitial commit"), 15000);
+    QVERIFY(waitIdle());
+    QCOMPARE(git(m_repo, {QStringLiteral("show"), QStringLiteral("--name-only"), QStringLiteral("--format="), QStringLiteral("HEAD~1")}),
+             QStringLiteral("c1.txt\nc3.txt"));
+    QVERIFY(git(m_repo, {QStringLiteral("log"), QStringLiteral("-1"), QStringLiteral("--format=%b"), QStringLiteral("HEAD~1")}).contains(QStringLiteral("Body of three")));
+    QCOMPARE(read(m_repo, QStringLiteral("dirty.txt")), QByteArray("kept aside\n"));
+    QTRY_COMPARE_WITH_TIMEOUT(m_w->m_commits.size(), 3, 10000);
+    QCOMPARE(m_w->m_historyList->count(), 3);
+}
+
+void OperationsTest::reorderCommitsByDragging()
+{
+    commitFile(m_repo, QStringLiteral("r1.txt"), "1\n", QStringLiteral("R1"));
+    commitFile(m_repo, QStringLiteral("r2.txt"), "2\n", QStringLiteral("R2"));
+    m_w->refresh();
+    QVERIFY(waitIdle());
+    m_w->m_tabs->setCurrentIndex(1);
+    QTRY_COMPARE_WITH_TIMEOUT(m_w->m_historyList->count(), 3, 10000);
+    QTRY_COMPARE_WITH_TIMEOUT(m_w->m_ahead, 2, 10000);
+    // What a drop does: R1 moved above R2.
+    QVERIFY(m_w->m_historyList->model()->moveRow(QModelIndex(), 1, QModelIndex(), 0));
+    QTRY_COMPARE_WITH_TIMEOUT(git(m_repo, {QStringLiteral("log"), QStringLiteral("--format=%s")}), QStringLiteral("R1\nR2\nInitial commit"), 15000);
+    QVERIFY(waitIdle());
+    QTRY_COMPARE_WITH_TIMEOUT(m_w->m_historyList->item(0)->text(), QStringLiteral("R1"), 10000);
+
+    // Pushed commits: warned, and "No" puts the list back.
+    m_w->push();
+    QVERIFY(waitIdle());
+    QTRY_COMPARE_WITH_TIMEOUT(m_w->m_ahead, 0, 10000);
+    const QString head = git(m_repo, {QStringLiteral("rev-parse"), QStringLiteral("HEAD")});
+    expect(QStringLiteral("already pushed warning"), clickMessageBox(QMessageBox::No));
+    QVERIFY(m_w->m_historyList->model()->moveRow(QModelIndex(), 1, QModelIndex(), 0));
+    QVERIFY(waitIdle());
+    QTRY_COMPARE_WITH_TIMEOUT(m_w->m_historyList->item(0)->text(), QStringLiteral("R1"), 10000);
+    QCOMPARE(git(m_repo, {QStringLiteral("rev-parse"), QStringLiteral("HEAD")}), head);
+}
+
+void OperationsTest::squashMerge()
+{
+    git(m_repo, {QStringLiteral("switch"), QStringLiteral("-q"), QStringLiteral("-c"), QStringLiteral("sq")});
+    commitFile(m_repo, QStringLiteral("q1.txt"), "1\n", QStringLiteral("Q1"));
+    commitFile(m_repo, QStringLiteral("q2.txt"), "2\n", QStringLiteral("Q2"));
+    git(m_repo, {QStringLiteral("switch"), QStringLiteral("-q"), QStringLiteral("main")});
+    m_w->refresh();
+    QVERIFY(waitIdle());
+    const QString head = git(m_repo, {QStringLiteral("rev-parse"), QStringLiteral("HEAD")});
+    expect(QStringLiteral("branch to squash"), chooseInInput(QStringLiteral("sq")));
+    m_w->m_actSquashMerge->trigger();
+    QVERIFY(waitIdle());
+    QVERIFY(waitChanges(2));
+    QCOMPARE(git(m_repo, {QStringLiteral("rev-parse"), QStringLiteral("HEAD")}), head); // nothing committed yet
+    QCOMPARE(m_w->m_tabs->currentIndex(), 0);
+    QCOMPARE(m_w->m_summary->text(), QStringLiteral("Squash merge of sq"));
+    m_w->commit();
+    QVERIFY(waitIdle());
+    QCOMPARE(git(m_repo, {QStringLiteral("rev-list"), QStringLiteral("--parents"), QStringLiteral("-n1"), QStringLiteral("HEAD")}).split(QLatin1Char(' ')).size(), 2);
+    QCOMPARE(git(m_repo, {QStringLiteral("log"), QStringLiteral("-1"), QStringLiteral("--format=%s")}), QStringLiteral("Squash merge of sq"));
+}
+
+void OperationsTest::historyFilter()
+{
+    commitFile(m_repo, QStringLiteral("h1.txt"), "1\n", QStringLiteral("Fix the alpha parser"));
+    commitFile(m_repo, QStringLiteral("h2.txt"), "2\n", QStringLiteral("Add beta feature"));
+    m_w->refresh();
+    QVERIFY(waitIdle());
+    m_w->m_tabs->setCurrentIndex(1);
+    QTRY_COMPARE_WITH_TIMEOUT(m_w->m_historyList->count(), 3, 10000);
+    auto visible = [this] {
+        QStringList v;
+        for (int i = 0; i < m_w->m_historyList->count(); ++i)
+            if (!m_w->m_historyList->item(i)->isHidden())
+                v << m_w->m_historyList->item(i)->text();
+        return v;
+    };
+    m_w->m_historySearch->setText(QStringLiteral("BETA"));
+    QCOMPARE(visible(), QStringList{QStringLiteral("Add beta feature")});
+    QVERIFY(!m_w->m_historyList->dragEnabled());
+    m_w->m_historySearch->setText(git(m_repo, {QStringLiteral("rev-parse"), QStringLiteral("--short"), QStringLiteral("HEAD~1")}));
+    QCOMPARE(visible(), QStringList{QStringLiteral("Fix the alpha parser")});
+    m_w->m_historySearch->setText(QStringLiteral("Test User"));
+    QCOMPARE(visible().size(), 3);
+    m_w->m_historySearch->setText(QStringLiteral("no such thing"));
+    QVERIFY(visible().isEmpty());
+    // The filter survives a refresh of the list.
+    commitFile(m_repo, QStringLiteral("h3.txt"), "3\n", QStringLiteral("Beta follow-up"));
+    m_w->m_historySearch->setText(QStringLiteral("beta"));
+    m_w->refresh();
+    QVERIFY(waitIdle());
+    QTRY_COMPARE_WITH_TIMEOUT(m_w->m_historyList->count(), 4, 10000);
+    QCOMPARE(visible(), (QStringList{QStringLiteral("Beta follow-up"), QStringLiteral("Add beta feature")}));
+    m_w->m_historySearch->clear();
+    QCOMPARE(visible().size(), 4);
+    QVERIFY(m_w->m_historyList->dragEnabled());
+}
+
+void OperationsTest::lfsAndSubmoduleDiffs()
+{
+    const QString lfs = QStringLiteral(
+        "diff --git a/big.bin b/big.bin\nindex 1..2 100644\n--- a/big.bin\n+++ b/big.bin\n@@ -1,3 +1,3 @@\n"
+        " version https://git-lfs.github.com/spec/v1\n-oid sha256:%1\n-size 1024\n+oid sha256:%2\n+size 2097152\n")
+                              .arg(QString(64, QLatin1Char('a')), QString(64, QLatin1Char('b')));
+    const QString text = MainWindow::describeSpecialDiff(lfs);
+    QVERIFY2(text.contains(QStringLiteral("Git LFS")), qPrintable(text));
+    QVERIFY2(text.contains(QStringLiteral("KiB")) && text.contains(QStringLiteral("MiB")), qPrintable(text));
+    QVERIFY(MainWindow::describeSpecialDiff(QStringLiteral("diff --git a/x b/x\n@@ -1 +1 @@\n-a\n+b\n")).isEmpty());
+
+    // A real submodule that moved.
+    const QString lib = m_tmp.path() + QStringLiteral("/case%1/lib").arg(m_caseNo);
+    git(m_tmp.path(), {QStringLiteral("init"), QStringLiteral("-q"), lib});
+    commitFile(lib, QStringLiteral("lib.txt"), "1\n", QStringLiteral("Lib 1"));
+    git(m_repo, {QStringLiteral("-c"), QStringLiteral("protocol.file.allow=always"), QStringLiteral("submodule"), QStringLiteral("add"),
+                 QStringLiteral("-q"), lib, QStringLiteral("lib")});
+    git(m_repo, {QStringLiteral("commit"), QStringLiteral("-q"), QStringLiteral("-m"), QStringLiteral("Add lib")});
+    commitFile(m_repo + QStringLiteral("/lib"), QStringLiteral("lib.txt"), "2\n", QStringLiteral("Lib moves on"));
+    QVERIFY(waitChanges(1));
+    m_w->m_tabs->setCurrentIndex(0);
+    m_w->m_changesList->setCurrentItem(changeItem(QStringLiteral("lib")));
+    auto *msg = m_w->m_diff->findChild<QLabel *>(QStringLiteral("diffMessage"));
+    QVERIFY(msg);
+    QTRY_VERIFY_WITH_TIMEOUT(msg->isVisible() && msg->text().contains(QStringLiteral("Lib moves on")), 10000);
+}
+
+void OperationsTest::noClippedTextInDialogs()
+{
+    if (!m_clipped.isEmpty())
+        qWarning().noquote() << "clipped text:\n  " + m_clipped.join(QStringLiteral("\n  "));
+    QVERIFY2(m_clipped.isEmpty(), "some text is clipped, see the warnings above");
 }
 
 QTEST_MAIN(OperationsTest)

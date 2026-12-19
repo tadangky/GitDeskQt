@@ -2,7 +2,9 @@
 
 #include "Theme.h"
 
+#include <QActionGroup>
 #include <QApplication>
+#include <QSettings>
 #include <QClipboard>
 #include <QContextMenuEvent>
 #include <QEvent>
@@ -948,7 +950,44 @@ void SplitDiffView::contextMenuEvent(QContextMenuEvent *e)
         m_selEnd = int(m_rows.size()) - 1;
         viewport()->update();
     });
+    if (discardable && onDiscard) {
+        const bool range = m_selSide >= 0 && m_selAnchor >= 0;
+        const int lo = range ? qMin(m_selAnchor, m_selEnd) : rowAt(e->pos().y());
+        const int hi = range ? qMax(m_selAnchor, m_selEnd) : lo;
+        QList<int> lines;
+        for (int r = qMax(0, lo); r <= hi && r < m_rows.size(); ++r)
+            for (const Side *s : {&m_rows[r].l, &m_rows[r].r})
+                if (s->src >= 0)
+                    lines << s->src;
+        menu.addSeparator();
+        menu.addAction(range && hi > lo ? tr("Discard selected lines…") : tr("Discard this line…"), this,
+                       [this, lines] { onDiscard(lines, false); });
+        menu.addAction(tr("Discard this hunk…"), this, [this, lines] { onDiscard(lines, true); });
+    }
     menu.exec(e->globalPos());
+}
+
+void UnifiedDiffView::contextMenuEvent(QContextMenuEvent *e)
+{
+    QMenu *menu = createStandardContextMenu(e->pos());
+    if (discardable && onDiscard) {
+        const QTextCursor c = textCursor();
+        QList<int> lines;
+        if (c.hasSelection()) {
+            const int a = document()->findBlock(c.selectionStart()).blockNumber();
+            const int b = document()->findBlock(c.selectionEnd()).blockNumber();
+            for (int i = a; i <= b; ++i)
+                lines << i;
+        } else {
+            lines << cursorForPosition(e->pos()).blockNumber();
+        }
+        menu->addSeparator();
+        menu->addAction(c.hasSelection() ? tr("Discard selected lines…") : tr("Discard this line…"), this,
+                        [this, lines] { onDiscard(lines, false); });
+        menu->addAction(tr("Discard this hunk…"), this, [this, lines] { onDiscard(lines, true); });
+    }
+    menu->exec(e->globalPos());
+    delete menu;
 }
 
 // ───────────────────────────── container ─────────────────────────────
@@ -970,6 +1009,54 @@ DiffView::DiffView(QWidget *parent)
     m_stats->setTextFormat(Qt::RichText);
     h->addWidget(m_stats);
     h->addStretch(1);
+
+    m_optionsBtn = new QToolButton;
+    m_optionsBtn->setObjectName(QStringLiteral("flatTool"));
+    m_optionsBtn->setText(tr("Options"));
+    m_optionsBtn->setToolTip(tr("Whitespace and context lines"));
+    m_optionsBtn->setCursor(Qt::PointingHandCursor);
+    m_optionsBtn->setFocusPolicy(Qt::NoFocus);
+    m_optionsBtn->setPopupMode(QToolButton::InstantPopup);
+    {
+        auto *menu = new QMenu(m_optionsBtn);
+        QAction *ws = menu->addAction(tr("Hide whitespace changes"));
+        ws->setCheckable(true);
+        connect(ws, &QAction::toggled, this, [this](bool on) {
+            if (on == ignoreWhitespace())
+                return;
+            QSettings().setValue(QStringLiteral("diffIgnoreWhitespace"), on);
+            emit optionsChanged();
+        });
+        menu->addSection(tr("Context lines"));
+        auto *group = new QActionGroup(menu);
+        QList<QPair<QAction *, int>> contexts;
+        for (int n : {3, 10, 25, 0}) {
+            QAction *a = menu->addAction(n ? tr("%1 lines").arg(n) : tr("Whole file"));
+            a->setCheckable(true);
+            group->addAction(a);
+            contexts.append({a, n});
+            connect(a, &QAction::triggered, this, [this, n] {
+                if (n == contextLines())
+                    return;
+                QSettings().setValue(QStringLiteral("diffContext"), n);
+                emit optionsChanged();
+            });
+        }
+        connect(menu, &QMenu::aboutToShow, this, [ws, contexts] {
+            QSignalBlocker block(ws);
+            ws->setChecked(ignoreWhitespace());
+            for (const auto &c : contexts)
+                c.first->setChecked(c.second == contextLines());
+        });
+        m_optionsBtn->setMenu(menu);
+    }
+    {
+        QSizePolicy sp = m_optionsBtn->sizePolicy();
+        sp.setRetainSizeWhenHidden(true);
+        m_optionsBtn->setSizePolicy(sp);
+    }
+    h->addWidget(m_optionsBtn);
+    h->addSpacing(8);
 
     m_unifiedBtn = new QToolButton;
     m_unifiedBtn->setObjectName(QStringLiteral("segLeft"));
@@ -1020,6 +1107,9 @@ DiffView::DiffView(QWidget *parent)
     m_splitView->onLineClicked = clicked;
     m_unified->excluded = &m_excludedLines;
     m_splitView->excluded = &m_excludedLines;
+    auto discard = [this](const QList<int> &lines, bool hunk) { requestDiscard(lines, hunk); };
+    m_unified->onDiscard = discard;
+    m_splitView->onDiscard = discard;
 
     setMessage(QString());
 }
@@ -1034,6 +1124,74 @@ void DiffView::setLineSelectable(bool on)
     m_unified->updateGutterCursor();
     updateStats();
     repaintViews();
+}
+
+void DiffView::setDiscardable(bool on)
+{
+    m_unified->discardable = on;
+    m_splitView->discardable = on;
+}
+
+bool DiffView::ignoreWhitespace()
+{
+    return QSettings().value(QStringLiteral("diffIgnoreWhitespace"), false).toBool();
+}
+
+int DiffView::contextLines()
+{
+    return qMax(0, QSettings().value(QStringLiteral("diffContext"), 3).toInt());
+}
+
+QStringList DiffView::gitDiffOptions()
+{
+    const int n = contextLines();
+    QStringList o{QStringLiteral("-U%1").arg(n == 0 ? 1000000 : n)};
+    if (ignoreWhitespace())
+        o << QStringLiteral("-w");
+    return o;
+}
+
+bool DiffView::isChangeLine(int i) const
+{
+    if (i < 0 || i >= m_lines.size())
+        return false;
+    const QString &t = m_lines[i];
+    if (!(t.startsWith(QLatin1Char('+')) || t.startsWith(QLatin1Char('-'))) || t.startsWith(QLatin1String("+++ "))
+        || t.startsWith(QLatin1String("--- ")))
+        return false;
+    for (int k = i - 1; k >= 0; --k) { // inside a hunk, not in a file header
+        if (m_lines[k].startsWith(QLatin1String("@@")))
+            return true;
+        if (m_lines[k].startsWith(QLatin1String("diff ")))
+            return false;
+    }
+    return false;
+}
+
+void DiffView::requestDiscard(const QList<int> &lines, bool wholeHunk)
+{
+    QSet<int> chosen;
+    for (int i : lines) {
+        if (!wholeHunk) {
+            if (isChangeLine(i))
+                chosen.insert(i);
+            continue;
+        }
+        int start = i;
+        while (start >= 0 && !m_lines[start].startsWith(QLatin1String("@@")))
+            --start;
+        if (start < 0) {
+            start = i; // on the hunk header itself or before the first hunk: take the next one
+            while (start < m_lines.size() && !m_lines[start].startsWith(QLatin1String("@@")))
+                ++start;
+        }
+        for (int k = start + 1; k < m_lines.size() && !m_lines[k].startsWith(QLatin1String("@@"))
+                                && !m_lines[k].startsWith(QLatin1String("diff ")); ++k)
+            if (isChangeLine(k))
+                chosen.insert(k);
+    }
+    if (!chosen.isEmpty())
+        emit discardLinesRequested(chosen);
 }
 
 void DiffView::setExcludedLines(const QSet<int> &lines)
@@ -1088,6 +1246,7 @@ void DiffView::setImages(const ImageVersion &before, const ImageVersion &after)
     setMessage(QString());
     m_unifiedBtn->hide(); // no text to lay out
     m_splitBtn->hide();
+    m_optionsBtn->hide();
     QString html;
     if (before.present && after.present && before.bytes > 0 && after.bytes > 0) {
         const qint64 d = after.bytes - before.bytes;
@@ -1107,6 +1266,7 @@ void DiffView::setMessage(const QString &message)
 {
     m_unifiedBtn->show();
     m_splitBtn->show();
+    m_optionsBtn->show();
     m_image->clear();
     m_text.clear();
     m_lines.clear();
@@ -1131,6 +1291,7 @@ void DiffView::setDiff(QString text, bool keepScroll)
     m_hasDiff = true;
     m_unifiedBtn->show();
     m_splitBtn->show();
+    m_optionsBtn->show();
     m_image->clear();
     showCurrent(keepScroll);
 }

@@ -96,6 +96,70 @@ QString relativeTime(const QString &isoDate)
 
 // Builds a patch (against HEAD) that contains only the picked lines of a one-file `git diff HEAD` output.
 // Left-out removals become context, left-out additions are dropped; hunk headers are recomputed.
+QByteArray discardPatch(const QString &diff, const QSet<int> &chosen)
+{
+    // Old side: the working tree with the chosen changes undone; new side: the working tree.
+    // Unchosen removals are not in either (dropped), unchosen additions are in both (context).
+    static const QRegularExpression hunkRe(QStringLiteral("^@@ -(\\d+)(?:,(\\d+))? \\+(\\d+)(?:,(\\d+))? @@(.*)$"));
+    const QStringList lines = diff.split(QLatin1Char('\n'));
+    QString out;
+    int i = 0;
+    for (; i < lines.size() && !lines[i].startsWith(QLatin1String("@@")); ++i)
+        if (!lines[i].isEmpty())
+            out += lines[i] + QLatin1Char('\n');
+    bool any = false;
+    while (i < lines.size()) {
+        const auto m = hunkRe.match(lines[i]);
+        if (!m.hasMatch()) {
+            ++i;
+            continue;
+        }
+        const int newStart = m.captured(3).toInt();
+        ++i;
+        QString body;
+        int oldCount = 0, newCount = 0;
+        bool changed = false, lastKept = false;
+        for (; i < lines.size() && !lines[i].startsWith(QLatin1String("@@")) && !lines[i].startsWith(QLatin1String("diff ")); ++i) {
+            const QString &l = lines[i];
+            if (l.isEmpty())
+                continue;
+            const QChar ch = l.at(0);
+            if (ch == QLatin1Char(' ')) {
+                body += l + QLatin1Char('\n');
+                ++oldCount;
+                ++newCount;
+                lastKept = true;
+            } else if (ch == QLatin1Char('-')) {
+                lastKept = chosen.contains(i);
+                if (lastKept) {
+                    body += l + QLatin1Char('\n');
+                    ++oldCount;
+                    changed = true;
+                }
+            } else if (ch == QLatin1Char('+')) {
+                if (chosen.contains(i)) {
+                    body += l + QLatin1Char('\n');
+                    changed = true;
+                } else {
+                    body += QLatin1Char(' ') + l.mid(1) + QLatin1Char('\n');
+                    ++oldCount;
+                }
+                ++newCount;
+                lastKept = true;
+            } else if (ch == QLatin1Char('\\')) {
+                if (lastKept)
+                    body += l + QLatin1Char('\n');
+            }
+        }
+        if (!changed)
+            continue;
+        any = true;
+        out += QStringLiteral("@@ -%1,%2 +%1,%3 @@\n").arg(newStart).arg(oldCount).arg(newCount);
+        out += body;
+    }
+    return any ? out.toUtf8() : QByteArray();
+}
+
 QByteArray partialPatch(const QString &diff, const QSet<int> &excluded, QString *error)
 {
     static const QRegularExpression hunkRe(QStringLiteral("^@@ -(\\d+)(?:,(\\d+))? \\+(\\d+)(?:,(\\d+))? @@(.*)$"));

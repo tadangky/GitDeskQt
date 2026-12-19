@@ -47,11 +47,15 @@ public:
     const QSet<int> *excluded = nullptr;
     bool selectable = false;
     std::function<void(int)> onLineClicked;
+    // Discarding lines from the context menu: the diff lines under the selection (or the click).
+    bool discardable = false;
+    std::function<void(const QList<int> &lines, bool wholeHunk)> onDiscard;
 
 protected:
     void paintEvent(QPaintEvent *e) override;
     void changeEvent(QEvent *e) override;
     void resizeEvent(QResizeEvent *e) override;
+    void contextMenuEvent(QContextMenuEvent *e) override;
 
 private:
     void classifyLines(const QVector<DiffLineRole> &roles);
@@ -79,6 +83,8 @@ public:
     const QSet<int> *excluded = nullptr;
     bool selectable = false;
     std::function<void(int)> onLineClicked;
+    bool discardable = false;
+    std::function<void(const QList<int> &lines, bool wholeHunk)> onDiscard;
 
 protected:
     void paintEvent(QPaintEvent *e) override;
@@ -147,9 +153,20 @@ public:
     void setExcludedLines(const QSet<int> &lines);
     QSet<int> excludedLines() const { return m_excludedLines; }
 
+    // "Discard …" in the context menu of changed lines (working-copy diffs only).
+    void setDiscardable(bool on);
+
+    // Diff options shared by every diff (stored in the settings): hide whitespace-only changes,
+    // lines of context around each change (0 = the whole file).
+    static bool ignoreWhitespace();
+    static int contextLines();
+    static QStringList gitDiffOptions();
+
 signals:
     void splitChanged(bool split);
     void excludedLinesChanged(const QSet<int> &lines);
+    void optionsChanged();
+    void discardLinesRequested(const QSet<int> &lines);
 
 protected:
     void changeEvent(QEvent *e) override;
@@ -158,10 +175,13 @@ private:
     void showCurrent(bool keepScroll);
     void updateStats();
     void toggleLine(int line);
+    void requestDiscard(const QList<int> &lines, bool wholeHunk);
+    bool isChangeLine(int i) const;
     void repaintViews();
 
     QWidget *m_header = nullptr;
     QLabel *m_stats = nullptr;
+    QToolButton *m_optionsBtn = nullptr;
     QToolButton *m_unifiedBtn = nullptr;
     QToolButton *m_splitBtn = nullptr;
     QStackedWidget *m_stack = nullptr;

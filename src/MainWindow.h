@@ -101,6 +101,8 @@ private:
     void commit();
     void changesContextMenu(const QPoint &pos);
     void discardChanges(const QList<int> &indexes);
+    void discardLines(const QSet<int> &lines);
+    void reshowDiff();
     void ignorePath(const QString &path);
     QIcon statusIcon(const FileChange &c) const;
 
@@ -112,9 +114,17 @@ private:
     // branches
     void showBranchPopup();
     void switchBranch(const QString &name);
+    void switchWithChanges(const QString &target, const QStringList &switchArgs);
+    void offerLeftChanges(const QString &repo, const QString &branch);
+    void showStashes();
+    void applyHistoryFilter();
+    void checkLfs();
+    static QString describeSpecialDiff(const QString &raw);
+    void onHistoryRowsMoved();
     void newBranch(const QString &startPoint = {});
     void deleteBranch();
-    void mergeBranch();
+    void renameBranch();
+    void mergeBranch(bool squash = false);
     void checkoutRemoteBranch();
 
     // remote / misc
@@ -128,6 +138,11 @@ private:
     void stashPop();
     void openInFileManager(const QString &path = {});
     void openFile(const QString &path);
+    void openInEditor(const QString &path = {});
+    bool chooseEditor();
+    void squashCommits(const QStringList &shas);
+    void reorderCommits(const QStringList &newOrder);
+    void rewriteHistory(const QString &label, int oldestIndex, const QStringList &todo);
 
     // advanced operations (MainWindowOps.cpp)
     void detectOperation();
@@ -206,6 +221,7 @@ private:
     QPushButton *m_opAbort = nullptr;
     QSplitter *m_historySplitter = nullptr;
     QListWidget *m_historyList = nullptr;
+    QLineEdit *m_historySearch = nullptr;
     QListWidget *m_commitFiles = nullptr;
 
     DiffView *m_diff = nullptr;
@@ -234,6 +250,11 @@ private:
     QAction *m_actStashPop = nullptr;
     QAction *m_actFileManager = nullptr;
     QAction *m_actTerminal = nullptr;
+    QAction *m_actEditor = nullptr;
+    QAction *m_actSquashMerge = nullptr;
+    QAction *m_actSubmodules = nullptr;
+    QAction *m_actStashes = nullptr;
+    QAction *m_actRenameBranch = nullptr;
     QAction *m_actNewBranch = nullptr;
     QAction *m_actDeleteBranch = nullptr;
     QAction *m_actMerge = nullptr;
