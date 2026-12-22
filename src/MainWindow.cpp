@@ -3061,9 +3061,8 @@ void MainWindow::showError(const QString &title, const QString &text)
             editGitConfig(true);
         return;
     }
-    QMessageBox box(QMessageBox::Warning, title, text, QMessageBox::Ok, this);
-    box.setTextFormat(Qt::PlainText); // git / server output is never rendered as markup
-    box.setTextInteractionFlags(Qt::TextSelectableByMouse);
+    QMessageBox box(QMessageBox::Warning, title, QString(), QMessageBox::Ok, this);
+    setOutputText(box, text); // plain text: git / server output is never rendered as markup
     box.exec();
 }
 

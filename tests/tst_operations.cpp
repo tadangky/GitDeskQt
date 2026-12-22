@@ -9,6 +9,7 @@
 // text) and saves a screenshot of it in the folder printed at start-up.
 
 #include "DiffView.h"
+#include "GitConfigDialog.h"
 #include "GitRunner.h"
 #include "MainWindow.h"
 #include "Theme.h"
@@ -80,6 +81,10 @@ private slots:
     void squashMerge();
     void historyFilter();
     void lfsAndSubmoduleDiffs();
+    void longTextKeepsWindowOnScreen_data();
+    void longTextKeepsWindowOnScreen();
+    void longErrorFitsOnScreen();
+    void closeGitSettingsWhileLoading();
     void noClippedTextInDialogs();
 
 private:
@@ -1322,6 +1327,78 @@ void OperationsTest::lfsAndSubmoduleDiffs()
     auto *msg = m_w->m_diff->findChild<QLabel *>(QStringLiteral("diffMessage"));
     QVERIFY(msg);
     QTRY_VERIFY_WITH_TIMEOUT(msg->isVisible() && msg->text().contains(QStringLiteral("Lib moves on")), 10000);
+}
+
+// Text that comes from git must never widen the window: past the screen edge the minimize and close
+// buttons cannot be reached any more.
+void OperationsTest::longTextKeepsWindowOnScreen_data()
+{
+    QTest::addColumn<QString>("where");
+    for (const char *w : {"status", "diffMessage", "branch", "banner"})
+        QTest::newRow(w) << QString::fromLatin1(w);
+}
+
+void OperationsTest::longTextKeepsWindowOnScreen()
+{
+    QFETCH(QString, where);
+    m_w->m_tabs->setCurrentIndex(0);
+    QVERIFY(waitIdle());
+    const int minimum = m_w->minimumSizeHint().width();
+    const int width = m_w->width();
+    const QString longText(600, QLatin1Char('W')); // no spaces: word wrap alone cannot break it
+    if (where == QLatin1String("status")) {
+        emit m_w->m_git->progress(longText);
+        QCOMPARE(m_w->m_statusLabel->text(), longText);
+    } else if (where == QLatin1String("diffMessage")) {
+        m_w->m_diff->setMessage(longText);
+    } else if (where == QLatin1String("branch")) {
+        m_w->m_branch = longText;
+        m_w->updateCommitButton();
+    } else {
+        m_w->m_operation = MainWindow::Operation::Rebase;
+        m_w->m_operationBranch = longText;
+        m_w->updateOperationBanner();
+    }
+    QTest::qWait(100);
+    const int newMinimum = m_w->minimumSizeHint().width();
+    const int newWidth = m_w->width();
+    m_w->m_operation = MainWindow::Operation::None;
+    m_w->updateOperationBanner();
+    qInfo() << "minimum width" << minimum << "->" << newMinimum << ", width" << width << "->" << newWidth;
+    QCOMPARE(newWidth, width);
+    QVERIFY2(newMinimum <= 1000, "long text raises the window's minimum width");
+}
+
+// The box is modal: when its OK button is below the screen edge, the whole app looks frozen.
+void OperationsTest::longErrorFitsOnScreen()
+{
+    QString text = QString(2000, QLatin1Char('W')) + QLatin1Char('\n');
+    for (int i = 0; i < 400; ++i)
+        text += QStringLiteral("hook output line %1: src/some/folder/file%1.ts has a problem\n").arg(i);
+    QSize box;
+    QString details;
+    const QSize screen = m_w->screen()->availableSize();
+    expect(QStringLiteral("long error"), [&](QWidget *w) {
+        box = w->frameSize();
+        details = qobject_cast<QMessageBox *>(w)->detailedText();
+        clickMessageBox(QMessageBox::Ok)(w);
+    });
+    m_w->showError(QStringLiteral("Commit failed"), text);
+    qInfo() << "box" << box << "screen" << screen;
+    QVERIFY(box.height() <= screen.height());
+    QVERIFY(box.width() <= screen.width());
+    QCOMPARE(details, text); // nothing is lost
+}
+
+// git replies after the dialog is gone; the reply used to be written into the destroyed dialog.
+void OperationsTest::closeGitSettingsWhileLoading()
+{
+    for (int i = 0; i < 5; ++i) {
+        auto *dlg = new GitConfigDialog(m_w->m_git, GitConfigDialog::Scope::Local, m_repo, m_w);
+        QVERIFY(m_w->m_git->runningCount() > 0);
+        delete dlg;
+    }
+    QVERIFY(waitIdle());
 }
 
 void OperationsTest::noClippedTextInDialogs()

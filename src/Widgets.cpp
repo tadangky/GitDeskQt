@@ -6,6 +6,7 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QRegularExpression>
@@ -16,6 +17,31 @@
 #include <QPushButton>
 #include <QScreen>
 #include <QVBoxLayout>
+
+// ─────────────────────────────── message boxes ───────────────────────────────
+
+void setOutputText(QMessageBox &box, const QString &text, const QString &intro)
+{
+    constexpr int kEdgeLines = 6; // kept at each end: git states the reason first, hooks state it last
+    constexpr int kMaxLineWidth = 600; // px; long paths have no spaces to wrap at
+    QStringList lines = text.split(QLatin1Char('\n'));
+    bool shortened = false;
+    if (lines.size() > 2 * kEdgeLines + 1) {
+        lines = lines.mid(0, kEdgeLines) + QStringList{QStringLiteral("…")} + lines.mid(lines.size() - kEdgeLines);
+        shortened = true;
+    }
+    const QFontMetrics fm(box.font());
+    for (QString &line : lines) {
+        const QString fitted = fm.elidedText(line, Qt::ElideRight, kMaxLineWidth);
+        shortened = shortened || fitted != line;
+        line = fitted;
+    }
+    box.setTextFormat(Qt::PlainText);
+    box.setTextInteractionFlags(Qt::TextSelectableByMouse);
+    box.setText(intro + lines.join(QLatin1Char('\n')));
+    if (shortened)
+        box.setDetailedText(text);
+}
 
 // ─────────────────────────────── HeaderButton ───────────────────────────────
 

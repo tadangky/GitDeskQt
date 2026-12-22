@@ -15,6 +15,7 @@
 #include <QMenu>
 #include <QPainter>
 #include <QRegularExpression>
+#include <QScrollArea>
 #include <QScrollBar>
 #include <QStackedWidget>
 #include <QTextBlock>
@@ -1097,7 +1098,13 @@ DiffView::DiffView(QWidget *parent)
     mv->addWidget(m_message);
     m_stack->addWidget(m_unified);
     m_stack->addWidget(m_splitView);
-    m_stack->addWidget(msgPage);
+    // Scrolls instead of growing: git errors and paths can be longer than the screen, and the label's
+    // minimum size would otherwise push the window's own buttons off the screen.
+    auto *msgScroll = new QScrollArea;
+    msgScroll->setFrameShape(QFrame::NoFrame);
+    msgScroll->setWidgetResizable(true);
+    msgScroll->setWidget(msgPage);
+    m_stack->addWidget(msgScroll);
     m_image = new ImageDiffView;
     m_stack->addWidget(m_image);
     v->addWidget(m_stack, 1);

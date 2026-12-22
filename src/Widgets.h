@@ -14,7 +14,12 @@
 class QLineEdit;
 class QListWidget;
 class QLabel;
+class QMessageBox;
 class QVBoxLayout;
+
+// Shows git / server output in a message box as plain text. Long output is shortened, with the full text
+// under "Show Details…", so the box and its buttons always fit on the screen.
+void setOutputText(QMessageBox &box, const QString &text, const QString &intro = QString());
 
 // Big two-line button used in the top bar ("Current branch / main").
 class HeaderButton : public QAbstractButton

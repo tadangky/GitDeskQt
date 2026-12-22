@@ -1,6 +1,7 @@
 #include "GitConfigDialog.h"
 
 #include "GitRunner.h"
+#include "Widgets.h"
 
 #include <QComboBox>
 #include <QDialogButtonBox>
@@ -13,6 +14,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
+#include <QPointer>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QTableWidget>
@@ -203,6 +205,7 @@ void GitConfigDialog::load()
     m_inherited.clear();
     m_origin.clear();
     m_loads = 2;
+    const QPointer<GitConfigDialog> guard(this); // git outlives the dialog when it is closed early
 
     auto done = [this] {
         if (--m_loads == 0) {
@@ -213,9 +216,13 @@ void GitConfigDialog::load()
 
     m_git->run(m_workDir, {QStringLiteral("config"), scopeFlag(), QStringLiteral("--null"), QStringLiteral("--list"),
                            QStringLiteral("--show-origin")},
-               [this, done](const GitResult &r) {
+               [this, guard, done](const GitResult &r) {
+                   if (!guard)
+                       return;
                    if (!r.ok() && !missingFile(r)) {
-                       QMessageBox::warning(this, windowTitle(), r.errorText());
+                       QMessageBox box(QMessageBox::Warning, windowTitle(), QString(), QMessageBox::Ok, this);
+                       setOutputText(box, r.errorText());
+                       box.exec();
                    } else if (r.ok()) {
                        QMap<QString, int> counts;
                        for (const ConfigEntry &e : parseList(r.out)) {
@@ -233,7 +240,9 @@ void GitConfigDialog::load()
 
     // Values from the wider scopes, shown as hints of what applies when a field is left empty.
     m_git->run(m_workDir, {QStringLiteral("config"), QStringLiteral("--null"), QStringLiteral("--list"), QStringLiteral("--show-scope")},
-               [this, done](const GitResult &r) {
+               [this, guard, done](const GitResult &r) {
+                   if (!guard)
+                       return;
                    const QStringList wider = m_scope == Scope::Global ? QStringList{QStringLiteral("system")}
                                                                       : QStringList{QStringLiteral("system"), QStringLiteral("global")};
                    if (r.ok())
@@ -389,12 +398,16 @@ void GitConfigDialog::runNext()
         return;
     }
     const QStringList args = m_pending.takeFirst();
-    m_git->run(m_workDir, args, [this, args](const GitResult &r) {
+    const QPointer<GitConfigDialog> guard(this);
+    m_git->run(m_workDir, args, [this, guard, args](const GitResult &r) {
+        if (!guard)
+            return;
         if (!r.ok()) {
             m_pending.clear();
-            QMessageBox::warning(this, windowTitle(),
-                                 tr("Could not save %1:\n\n%2").arg(args.value(args.size() - (args.contains(QStringLiteral("--unset")) ? 1 : 2)),
-                                                                    r.errorText()));
+            const QString key = args.value(args.size() - (args.contains(QStringLiteral("--unset")) ? 1 : 2));
+            QMessageBox box(QMessageBox::Warning, windowTitle(), QString(), QMessageBox::Ok, this);
+            setOutputText(box, r.errorText(), tr("Could not save %1:\n\n").arg(key));
+            box.exec();
             load(); // show what is actually stored now
             return;
         }
