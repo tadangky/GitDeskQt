@@ -22,6 +22,7 @@
 #include <QTextLayout>
 #include <QToolButton>
 #include <QVBoxLayout>
+#include <algorithm>
 
 static constexpr qsizetype kMaxDiffChars = 4 * 1024 * 1024;
 
@@ -141,7 +142,7 @@ QFont fileBarFont(const QFont &base)
 qreal fileBarGap(const QTextBlock &b)
 {
     const QTextLayout *l = b.layout();
-    return l && l->lineCount() > 1 ? l->lineAt(0).height() : 0;
+    return l && l->lineCount() > 1 && b.text().startsWith(QChar::LineSeparator) ? l->lineAt(0).height() : 0;
 }
 
 QFont monoFont()
@@ -287,6 +288,15 @@ void UnifiedDiffView::setDiff(const QStringList &lines, const QVector<DiffLineRo
         verticalScrollBar()->setValue(v);
     }
     viewport()->update();
+    m_gutter->update();
+}
+
+void UnifiedDiffView::setWrap(bool on)
+{
+    const int top = firstVisibleBlock().blockNumber(); // keep the same line at the top
+    setLineWrapMode(on ? QPlainTextEdit::WidgetWidth : QPlainTextEdit::NoWrap);
+    if (const QTextBlock b = document()->findBlockByNumber(top); b.isValid())
+        verticalScrollBar()->setValue(b.firstLineNumber());
     m_gutter->update();
 }
 
@@ -455,10 +465,12 @@ void UnifiedDiffView::paintGutter(QPaintEvent *e)
         const int i = b.blockNumber();
         if (i < m_oldNo.size()) {
             p.setPen(m_c.number);
+            const QTextLayout *l = b.layout(); // a wrapped line has its number next to its first row
+            const int numH = l && l->lineCount() > 1 ? qRound(l->lineAt(0).height()) : row.height();
             if (m_oldNo[i])
-                p.drawText(QRect(0, row.top(), half - 6, row.height()), Qt::AlignRight | Qt::AlignVCenter, QString::number(m_oldNo[i]));
+                p.drawText(QRect(0, row.top(), half - 6, numH), Qt::AlignRight | Qt::AlignVCenter, QString::number(m_oldNo[i]));
             if (m_newNo[i])
-                p.drawText(QRect(half, row.top(), half - 6, row.height()), Qt::AlignRight | Qt::AlignVCenter, QString::number(m_newNo[i]));
+                p.drawText(QRect(half, row.top(), half - 6, numH), Qt::AlignRight | Qt::AlignVCenter, QString::number(m_newNo[i]));
         }
         if (selectable && !out && (type == LtAdded || type == LtRemoved))
             p.fillRect(QRect(0, row.top(), 3, row.height()), m_c.selection.rgb()); // "will be committed" bar
@@ -522,6 +534,7 @@ void SplitDiffView::clearDiff()
     m_rows.squeeze();
     m_digits = 0;
     m_maxChars = 0;
+    m_layoutWidth = -1;
     m_selSide = m_selAnchor = m_selEnd = -1;
     updateScrollBars();
     viewport()->update();
@@ -532,6 +545,7 @@ void SplitDiffView::setDiff(const QStringList &lines, const QVector<DiffLineRole
     const int h = horizontalScrollBar()->value();
     const int v = verticalScrollBar()->value();
     build(lines, roles);
+    m_layoutWidth = -1;
     m_selSide = m_selAnchor = m_selEnd = -1;
     updateScrollBars();
     horizontalScrollBar()->setValue(keepScroll ? h : 0);
@@ -676,24 +690,125 @@ int SplitDiffView::numberWidth() const
     return fontMetrics().horizontalAdvance(QLatin1Char('9')) * m_digits + 18;
 }
 
+void SplitDiffView::setWrap(bool on)
+{
+    if (on == m_wrap)
+        return;
+    const int top = rowOfLine(verticalScrollBar()->value()); // keep the same row at the top
+    m_wrap = on;
+    m_layoutWidth = -1;
+    updateScrollBars();
+    verticalScrollBar()->setValue(rowTop(top));
+    horizontalScrollBar()->setValue(0);
+    viewport()->update();
+}
+
+int SplitDiffView::rowTop(int row) const
+{
+    return m_wrap ? m_rowTops.value(row) : row;
+}
+
+int SplitDiffView::rowOfLine(int line) const
+{
+    if (!m_wrap || m_rowTops.isEmpty())
+        return line;
+    return int(std::upper_bound(m_rowTops.cbegin(), m_rowTops.cend(), line) - m_rowTops.cbegin()) - 1;
+}
+
+// Room for text in one half, or across both for headers.
+int SplitDiffView::textWidth(bool span) const
+{
+    const int w = viewport()->width();
+    return qMax(1, (span ? w : w / 2) - numberWidth() - 16);
+}
+
+// Where each row of a wrapped line starts. Breaks after a space when there is one, else anywhere.
+// Measured per character: laying out every line with QTextLayout is too slow for large diffs.
+QVector<int> SplitDiffView::wrapStarts(const QString &text, int width) const
+{
+    QVector<int> starts{0};
+    const QFontMetricsF fm(font());
+    qreal x = 0;
+    qreal sinceBreak = 0; // width of the text after the last possible break
+    int lastBreak = -1;
+    for (int i = 0; i < text.size();) {
+        char32_t ch = text[i].unicode();
+        int len = 1;
+        if (text[i].isHighSurrogate() && i + 1 < text.size() && text[i + 1].isLowSurrogate()) {
+            ch = QChar::surrogateToUcs4(text[i], text[i + 1]);
+            len = 2;
+        }
+        auto it = m_charWidths.constFind(ch);
+        if (it == m_charWidths.constEnd())
+            it = m_charWidths.insert(ch, QChar::isMark(ch) ? 0 : fm.horizontalAdvance(text.mid(i, len)));
+        const qreal cw = *it;
+        // Spaces may hang over the edge, so a line never starts with the space that ended the last one.
+        if (x + cw > width && i > starts.last() && ch != U' ' && cw > 0) {
+            if (lastBreak > starts.last()) {
+                starts.append(lastBreak);
+                x = sinceBreak;
+            }
+            if (x + cw > width && i > starts.last()) {
+                starts.append(i);
+                x = 0;
+            }
+            lastBreak = -1;
+        }
+        x += cw;
+        sinceBreak += cw;
+        i += len;
+        if (ch == U' ') {
+            lastBreak = i;
+            sinceBreak = 0;
+        }
+    }
+    return starts;
+}
+
+void SplitDiffView::layoutRows()
+{
+    if (!m_wrap) {
+        m_rowTops.clear();
+        return;
+    }
+    if (m_layoutWidth == viewport()->width())
+        return;
+    m_layoutWidth = viewport()->width();
+    m_rowTops.resize(m_rows.size() + 1);
+    const int sideW = textWidth(false), spanW = textWidth(true);
+    int line = 0;
+    for (qsizetype i = 0; i < m_rows.size(); ++i) {
+        const Row &r = m_rows[i];
+        m_rowTops[i] = line;
+        if (r.span) {
+            line += r.l.type == File ? 1 : int(wrapStarts(r.l.text, spanW).size());
+        } else {
+            const int left = int(wrapStarts(r.l.text, sideW).size());
+            line += r.l.type == Context ? left : qMax(left, int(wrapStarts(r.r.text, sideW).size()));
+        }
+    }
+    m_rowTops[m_rows.size()] = line;
+}
+
 void SplitDiffView::updateScrollBars()
 {
+    layoutRows();
     const int rh = rowHeight();
     const int visible = qMax(1, viewport()->height() / rh);
-    verticalScrollBar()->setRange(0, qMax(0, int(m_rows.size()) - visible));
+    verticalScrollBar()->setRange(0, qMax(0, rowTop(int(m_rows.size())) - visible));
     verticalScrollBar()->setPageStep(visible);
     verticalScrollBar()->setSingleStep(1);
 
     const int cw = fontMetrics().horizontalAdvance(QLatin1Char('M'));
-    const int textW = qMax(1, viewport()->width() / 2 - numberWidth() - 16);
-    horizontalScrollBar()->setRange(0, qMax(0, m_maxChars * cw + 24 - textW));
+    const int textW = textWidth(false);
+    horizontalScrollBar()->setRange(0, m_wrap ? 0 : qMax(0, m_maxChars * cw + 24 - textW));
     horizontalScrollBar()->setPageStep(textW);
     horizontalScrollBar()->setSingleStep(cw * 3);
 }
 
 int SplitDiffView::rowAt(int y) const
 {
-    const int row = verticalScrollBar()->value() + y / rowHeight();
+    const int row = rowOfLine(verticalScrollBar()->value() + y / rowHeight());
     return qBound(0, row, qMax(0, int(m_rows.size()) - 1));
 }
 
@@ -702,11 +817,12 @@ int SplitDiffView::sideAt(int x) const
     return x < viewport()->width() / 2 ? 0 : 1;
 }
 
-void SplitDiffView::paintSide(QPainter &p, const Side &s, int x, int w, int y, int rh, bool selected) const
+void SplitDiffView::paintSide(QPainter &p, const Side &s, int x, int w, int y, int rowH, bool selected) const
 {
+    const int rh = rowHeight(); // one text line; the row is taller when it is wrapped
     const int nw = numberWidth();
-    const QRect gutter(x, y, nw, rh);
-    const QRect textRect(x + nw, y, w - nw, rh);
+    const QRect gutter(x, y, nw, rowH);
+    const QRect textRect(x + nw, y, w - nw, rowH);
     const bool out = excluded && s.src >= 0 && excluded->contains(s.src) && (s.type == Added || s.type == Removed);
     switch (out ? Context : s.type) {
     case Added:
@@ -718,7 +834,7 @@ void SplitDiffView::paintSide(QPainter &p, const Side &s, int x, int w, int y, i
         p.fillRect(textRect, m_c.removed);
         break;
     case Filler: {
-        const QRect all(x, y, w, rh);
+        const QRect all(x, y, w, rowH);
         p.fillRect(all, m_c.filler);
         QColor hatch = m_c.border;
         hatch.setAlpha(110);
@@ -740,13 +856,30 @@ void SplitDiffView::paintSide(QPainter &p, const Side &s, int x, int w, int y, i
         p.drawText(QRect(x, y, nw - 8, rh), Qt::AlignRight | Qt::AlignVCenter, QString::number(s.no));
     }
     if (selectable && !out && (s.type == Added || s.type == Removed))
-        p.fillRect(QRect(x, y, 3, rh), m_c.selection.rgb()); // "will be committed" bar
+        p.fillRect(QRect(x, y, 3, rowH), m_c.selection.rgb()); // "will be committed" bar
     if (s.text.isEmpty())
         return;
 
     p.save();
     p.setClipRect(textRect.adjusted(1, 0, 0, 0));
     const int x0 = x + nw + 8 - horizontalScrollBar()->value();
+    if (m_wrap) {
+        const QVector<int> starts = wrapStarts(s.text, textWidth(false));
+        p.setPen(m_c.text);
+        for (int k = qMax(0, -y / rh); k < starts.size() && y + k * rh < viewport()->height(); ++k) {
+            const int from = starts[k];
+            const int to = k + 1 < starts.size() ? starts[k + 1] : int(s.text.size());
+            const int hlFrom = qMax(from, s.hlStart), hlTo = qMin(to, s.hlStart + s.hlLen);
+            if (s.hlStart >= 0 && !out && hlFrom < hlTo) {
+                const int hx = x0 + fm.horizontalAdvance(s.text.mid(from, hlFrom - from));
+                const int hw = fm.horizontalAdvance(s.text.mid(hlFrom, hlTo - hlFrom));
+                p.fillRect(QRect(hx, y + k * rh + 1, hw, rh - 2), s.type == Added ? m_c.addedStrong : m_c.removedStrong);
+            }
+            p.drawText(QPoint(x0, baseline + k * rh), s.text.mid(from, to - from));
+        }
+        p.restore();
+        return;
+    }
     if (s.hlStart >= 0 && !out) {
         const int hx = x0 + fm.horizontalAdvance(s.text.left(s.hlStart));
         const int hw = fm.horizontalAdvance(s.text.mid(s.hlStart, s.hlLen));
@@ -771,16 +904,20 @@ void SplitDiffView::paintEvent(QPaintEvent *e)
     const int w = viewport()->width();
     const int half = w / 2;
     const int nw = numberWidth();
-    const int first = verticalScrollBar()->value();
+    const int topLine = verticalScrollBar()->value();
+    const int first = rowOfLine(topLine);
     const int selLo = qMin(m_selAnchor, m_selEnd), selHi = qMax(m_selAnchor, m_selEnd);
     const QFontMetrics fm = fontMetrics();
 
-    int y = 0;
-    for (int i = first; i < m_rows.size() && y < viewport()->height(); ++i, y += rh) {
+    for (int i = first; i < m_rows.size(); ++i) {
+        const int y = (rowTop(i) - topLine) * rh; // negative when the first row is partly scrolled away
+        if (y >= viewport()->height())
+            break;
+        const int rowH = (rowTop(i + 1) - rowTop(i)) * rh;
         const Row &row = m_rows[i];
         const bool sel = m_selSide >= 0 && i >= selLo && i <= selHi;
         if (row.span) {
-            const QRect r(0, y, w, rh);
+            const QRect r(0, y, w, rowH);
             if (row.l.type == Hunk)
                 p.fillRect(r, m_c.hunk);
             else if (row.l.type == Meta)
@@ -808,21 +945,28 @@ void SplitDiffView::paintEvent(QPaintEvent *e)
                 p.setClipRect(r);
                 p.setPen(row.l.type == Plain ? m_c.text : m_c.number);
                 const int x0 = (nw ? nw + 8 : 10) - horizontalScrollBar()->value();
-                p.drawText(QPoint(x0, y + (rh - fm.height()) / 2 + fm.ascent()), row.l.text);
+                const QVector<int> starts = m_wrap ? wrapStarts(row.l.text, textWidth(true)) : QVector<int>{0};
+                for (int k = 0; k < starts.size(); ++k)
+                    p.drawText(QPoint(x0, y + k * rh + (rh - fm.height()) / 2 + fm.ascent()),
+                               row.l.text.mid(starts[k], k + 1 < starts.size() ? starts[k + 1] - starts[k] : -1));
                 p.restore();
             }
             continue;
         }
-        paintSide(p, row.l, 0, half, y, rh, sel && m_selSide == 0);
-        paintSide(p, row.r, half, w - half, y, rh, sel && m_selSide == 1);
-        p.fillRect(QRect(half, y, 1, rh), m_c.border);
+        paintSide(p, row.l, 0, half, y, rowH, sel && m_selSide == 0);
+        paintSide(p, row.r, half, w - half, y, rowH, sel && m_selSide == 1);
+        p.fillRect(QRect(half, y, 1, rowH), m_c.border);
     }
 }
 
 void SplitDiffView::resizeEvent(QResizeEvent *e)
 {
     QAbstractScrollArea::resizeEvent(e);
+    const int top = rowOfLine(verticalScrollBar()->value());
+    const bool rewrap = m_wrap && m_layoutWidth != viewport()->width();
     updateScrollBars();
+    if (rewrap) // other line breaks: keep the same row at the top
+        verticalScrollBar()->setValue(rowTop(top));
 }
 
 void SplitDiffView::changeEvent(QEvent *e)
@@ -832,6 +976,8 @@ void SplitDiffView::changeEvent(QEvent *e)
         m_c.update(palette());
         viewport()->update();
     } else if (e->type() == QEvent::FontChange) {
+        m_charWidths.clear();
+        m_layoutWidth = -1;
         updateScrollBars();
     }
     QAbstractScrollArea::changeEvent(e);
@@ -1014,7 +1160,7 @@ DiffView::DiffView(QWidget *parent)
     m_optionsBtn = new QToolButton;
     m_optionsBtn->setObjectName(QStringLiteral("flatTool"));
     m_optionsBtn->setText(tr("Options"));
-    m_optionsBtn->setToolTip(tr("Whitespace and context lines"));
+    m_optionsBtn->setToolTip(tr("Whitespace, line wrapping and context lines"));
     m_optionsBtn->setCursor(Qt::PointingHandCursor);
     m_optionsBtn->setFocusPolicy(Qt::NoFocus);
     m_optionsBtn->setPopupMode(QToolButton::InstantPopup);
@@ -1028,6 +1174,9 @@ DiffView::DiffView(QWidget *parent)
             QSettings().setValue(QStringLiteral("diffIgnoreWhitespace"), on);
             emit optionsChanged();
         });
+        QAction *wrap = menu->addAction(tr("Wrap long lines"));
+        wrap->setCheckable(true);
+        connect(wrap, &QAction::triggered, this, [](bool on) { setWrapLines(on); });
         menu->addSection(tr("Context lines"));
         auto *group = new QActionGroup(menu);
         QList<QPair<QAction *, int>> contexts;
@@ -1043,9 +1192,10 @@ DiffView::DiffView(QWidget *parent)
                 emit optionsChanged();
             });
         }
-        connect(menu, &QMenu::aboutToShow, this, [ws, contexts] {
+        connect(menu, &QMenu::aboutToShow, this, [ws, wrap, contexts] {
             QSignalBlocker block(ws);
             ws->setChecked(ignoreWhitespace());
+            wrap->setChecked(wrapLines());
             for (const auto &c : contexts)
                 c.first->setChecked(c.second == contextLines());
         });
@@ -1117,6 +1267,8 @@ DiffView::DiffView(QWidget *parent)
     auto discard = [this](const QList<int> &lines, bool hunk) { requestDiscard(lines, hunk); };
     m_unified->onDiscard = discard;
     m_splitView->onDiscard = discard;
+    m_unified->setWrap(wrapLines());
+    m_splitView->setWrap(wrapLines());
 
     setMessage(QString());
 }
@@ -1142,6 +1294,25 @@ void DiffView::setDiscardable(bool on)
 bool DiffView::ignoreWhitespace()
 {
     return QSettings().value(QStringLiteral("diffIgnoreWhitespace"), false).toBool();
+}
+
+bool DiffView::wrapLines()
+{
+    return QSettings().value(QStringLiteral("diffWrapLines"), false).toBool();
+}
+
+void DiffView::setWrapLines(bool on)
+{
+    if (on == wrapLines())
+        return;
+    QSettings().setValue(QStringLiteral("diffWrapLines"), on);
+    const QWidgetList all = QApplication::allWidgets();
+    for (QWidget *w : all)
+        if (auto *view = qobject_cast<DiffView *>(w)) {
+            view->m_unified->setWrap(on);
+            view->m_splitView->setWrap(on);
+            emit view->wrapChanged(on);
+        }
 }
 
 int DiffView::contextLines()

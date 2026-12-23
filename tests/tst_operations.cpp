@@ -31,6 +31,7 @@
 #include <QProcess>
 #include <QPushButton>
 #include <QRadioButton>
+#include <QScrollBar>
 #include <QSettings>
 #include <QStyleFactory>
 #include <QTabWidget>
@@ -75,6 +76,8 @@ private slots:
     void deleteBranchOnRemote();
     void discardSelectedLines();
     void diffOptions();
+    void wrapLongLines();
+    void wrapLargeDiffIsFast();
     void externalEditor();
     void squashCommits();
     void reorderCommitsByDragging();
@@ -1147,6 +1150,100 @@ void OperationsTest::diffOptions()
     emit m_w->m_diff->optionsChanged();
     QTRY_VERIFY_WITH_TIMEOUT(!view->toPlainText().contains(QStringLiteral("line40")), 10000);
     QTRY_VERIFY_WITH_TIMEOUT(!m_w->m_diffRaw.isEmpty(), 10000);
+}
+
+void OperationsTest::wrapLongLines()
+{
+    // Line 2 is long with spaces, line 3 has none, line 4 is short; all three change.
+    const QByteArray words = QByteArray("some words to wrap ").repeated(40);
+    const QByteArray solid = QByteArray("x").repeated(700);
+    commitFile(m_repo, QStringLiteral("long.txt"), "first\n" + words + "old\n" + solid + "\nshort\nlast\n", QStringLiteral("Long lines"));
+    write(m_repo, QStringLiteral("long.txt"), "first\n" + words + "new\n" + solid + "y\nSHORT\nlast\n");
+    QVERIFY(waitChanges(1));
+    m_w->m_tabs->setCurrentIndex(0);
+    m_w->m_changesList->setCurrentItem(changeItem(QStringLiteral("long.txt")));
+    auto *unified = m_w->m_diff->findChild<UnifiedDiffView *>();
+    auto *split = m_w->m_diff->findChild<SplitDiffView *>();
+    QTRY_VERIFY_WITH_TIMEOUT(unified->toPlainText().contains(QStringLiteral("SHORT")), 10000);
+    const QString text = unified->toPlainText();
+    QVERIFY(unified->horizontalScrollBar()->maximum() > 0);
+
+    m_w->m_actWrapDiff->trigger();
+    QVERIFY(DiffView::wrapLines());
+    QTest::qWait(50);
+    QCOMPARE(unified->horizontalScrollBar()->maximum(), 0);
+    QCOMPARE(unified->toPlainText(), text); // only the display changes
+    shot(m_w, QStringLiteral("wrap-unified"));
+
+    m_w->m_diff->setSplit(true);
+    QTest::qWait(50);
+    QCOMPARE(split->horizontalScrollBar()->maximum(), 0);
+    shot(m_w, QStringLiteral("wrap-split"));
+
+    // Rows of a line join up to the line again, and none is wider than its column.
+    for (const QByteArray &raw : {words, solid, QByteArray("a b  c"), QByteArray(), QByteArray("một dòng tiếng Việt 漢字 😀 ").repeated(20)}) {
+        const QString line = QString::fromUtf8(raw);
+        const int width = split->textWidth(false);
+        const QVector<int> starts = split->wrapStarts(line, width);
+        QCOMPARE(starts.first(), 0);
+        for (int i = 0; i < starts.size(); ++i) {
+            const int to = i + 1 < starts.size() ? starts[i + 1] : int(line.size());
+            QVERIFY(i == 0 || starts[i] > starts[i - 1]);
+            QString part = line.mid(starts[i], to - starts[i]);
+            while (part.endsWith(QLatin1Char(' ')))
+                part.chop(1);
+            QVERIFY(QFontMetrics(split->font()).horizontalAdvance(part) <= width + 8);
+        }
+    }
+
+    // A click on the number of the line below the wrapped ones still picks that line.
+    int row = -1;
+    for (int i = 0; i < split->m_rows.size(); ++i)
+        if (split->m_rows[i].r.text == QLatin1String("SHORT"))
+            row = i;
+    QVERIFY(row > 0);
+    QVERIFY(split->rowTop(row) > row);
+    const int y = (split->rowTop(row) - split->verticalScrollBar()->value()) * split->rowHeight() + 3;
+    QCOMPARE(split->rowAt(y), row);
+    QCOMPARE(split->rowAt(y - split->rowHeight()), row - 1);
+    QVERIFY(m_w->m_diff->excludedLines().isEmpty());
+    QTest::mouseClick(split->viewport(), Qt::LeftButton, {}, QPoint(split->viewport()->width() / 2 + 6, y));
+    QCOMPARE(m_w->m_diff->excludedLines(), QSet<int>{split->m_rows[row].r.src});
+
+    m_w->resize(900, 800);
+    QTest::qWait(50);
+    QCOMPARE(split->horizontalScrollBar()->maximum(), 0);
+    m_w->m_actWrapDiff->trigger();
+    QVERIFY(!DiffView::wrapLines());
+    QVERIFY(split->horizontalScrollBar()->maximum() > 0);
+    QCOMPARE(split->rowTop(row), row);
+    m_w->m_diff->setSplit(false);
+}
+
+void OperationsTest::wrapLargeDiffIsFast()
+{
+    QString diff = QStringLiteral("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,13000 +1,13000 @@\n");
+    const QString body(300, QLatin1Char('w'));
+    for (int i = 0; i < 6500; ++i)
+        diff += QStringLiteral("-%1 %2\n+%1 %2!\n").arg(i).arg(body);
+    DiffView view;
+    view.resize(1200, 800);
+    view.show();
+    DiffView::setWrapLines(true);
+    for (bool split : {false, true}) {
+        view.setSplit(split);
+        QElapsedTimer t;
+        t.start();
+        view.setDiff(diff);
+        view.grab();
+        const qint64 shown = t.restart();
+        view.resize(split ? 1100 : 1150, 800);
+        view.grab();
+        qInfo() << (split ? "split" : "unified") << "chars" << diff.size() << "show ms" << shown << "resize ms" << t.elapsed();
+        QVERIFY(shown < 5000);
+        view.setMessage(QString());
+    }
+    DiffView::setWrapLines(false);
 }
 
 void OperationsTest::externalEditor()

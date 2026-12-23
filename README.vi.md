@@ -73,6 +73,8 @@ Cài đặt, git config và HOME được chuyển sang thư mục tạm; không
 - Diff có hai chế độ **Unified** và **Split** (hai cột song song). Chuyển bằng nút trên đầu khung diff
   hoặc Ctrl+Shift+D. Chế độ Split ghép cặp dòng bị xóa với dòng được thêm và tô đậm phần thay đổi
   trong dòng. Khung diff có số dòng cũ/mới và tổng số dòng +/−.
+  **Wrap long lines** (nút Options trên đầu khung diff, menu View, hoặc Alt+Z) tự xuống dòng để thấy hết dòng dài,
+  dùng được ở cả hai chế độ.
 - Branch: chuyển, tạo, xóa, merge, checkout branch remote; stash / pop
 - **Xem file theo thư mục** (nút thư mục phía trên danh sách, hoặc View → Group files by folder): cây thư mục
   thu gọn được như IDE, có checkbox cho từng thư mục

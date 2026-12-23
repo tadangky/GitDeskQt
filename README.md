@@ -74,6 +74,7 @@ Settings, git config and HOME are redirected to a temporary folder; nothing of y
 - Diff: **Unified** or **Split** (side by side) view, switched with the header buttons or Ctrl+Shift+D.
   Split view pairs removed and added lines and highlights the part of the line that changed.
   The diff pane shows old and new line numbers and +/− counts.
+  **Wrap long lines** (Options in the diff header, View menu, or Alt+Z) shows long lines in full, in both views.
 - Branches: switch, create, delete, merge, check out a remote branch; stash / pop
 - **Group files by folder** (folder button above the list, or View → Group files by folder): a collapsible tree
   like an IDE's, with a checkbox per folder

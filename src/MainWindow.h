@@ -263,6 +263,7 @@ private:
     QAction *m_actThemeLight = nullptr;
     QAction *m_actThemeDark = nullptr;
     QAction *m_actSplitDiff = nullptr;
+    QAction *m_actWrapDiff = nullptr;
     QAction *m_actGroupFolders = nullptr;
     QToolButton *m_groupButton = nullptr;
     QToolButton *m_commitGroupButton = nullptr;

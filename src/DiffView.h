@@ -4,6 +4,7 @@
 
 #include <QAbstractScrollArea>
 #include <QColor>
+#include <QHash>
 #include <QPlainTextEdit>
 #include <QSet>
 #include <QVector>
@@ -37,6 +38,7 @@ public:
 
     void setDiff(const QStringList &lines, const QVector<DiffLineRole> &roles, bool keepScroll);
     void clearDiff();
+    void setWrap(bool on);
 
     int gutterWidth() const;
     void paintGutter(QPaintEvent *e);
@@ -69,7 +71,8 @@ private:
 };
 
 // Side-by-side view: old file on the left, new file on the right, removed/added runs paired row by row.
-// Custom painted with a uniform row height, so it handles huge diffs; selection is line based per side.
+// Custom painted, so it handles huge diffs: every row is one text line high, or a whole number of them when
+// long lines are wrapped (the vertical scroll bar counts text lines). Selection is row based per side.
 class SplitDiffView : public QAbstractScrollArea
 {
     Q_OBJECT
@@ -79,6 +82,7 @@ public:
     void setDiff(const QStringList &lines, const QVector<DiffLineRole> &roles, bool keepScroll);
     void clearDiff();
     void copySelection() const;
+    void setWrap(bool on);
 
     const QSet<int> *excluded = nullptr;
     bool selectable = false;
@@ -98,6 +102,7 @@ protected:
     void scrollContentsBy(int dx, int dy) override;
 
 private:
+    friend class OperationsTest;
     enum Type : quint8 { Context, Added, Removed, Hunk, Meta, Plain, Filler, File };
     struct Side
     {
@@ -119,12 +124,21 @@ private:
     int rowHeight() const;
     int numberWidth() const;
     int rowAt(int y) const;
+    int rowTop(int row) const;    // first text line of a row, counted from the top of the diff
+    int rowOfLine(int line) const;
+    void layoutRows();
+    int textWidth(bool span) const;
+    QVector<int> wrapStarts(const QString &text, int width) const;
     int sideAt(int x) const;
-    void paintSide(QPainter &p, const Side &s, int x, int w, int y, int rh, bool selected) const;
+    void paintSide(QPainter &p, const Side &s, int x, int w, int y, int rowH, bool selected) const;
 
     QVector<Row> m_rows;
     int m_digits = 0;
     int m_maxChars = 0;
+    bool m_wrap = false;
+    QVector<int> m_rowTops;  // wrapped only: rowTop() of every row, then the total
+    int m_layoutWidth = -1;  // viewport width m_rowTops was computed for
+    mutable QHash<char32_t, qreal> m_charWidths;
     int m_selSide = -1;      // 0 left, 1 right
     int m_selAnchor = -1;
     int m_selEnd = -1;
@@ -162,10 +176,15 @@ public:
     static int contextLines();
     static QStringList gitDiffOptions();
 
+    // Long lines continue on the next row instead of scrolling sideways. Applies to every open diff.
+    static bool wrapLines();
+    static void setWrapLines(bool on);
+
 signals:
     void splitChanged(bool split);
     void excludedLinesChanged(const QSet<int> &lines);
     void optionsChanged();
+    void wrapChanged(bool on);
     void discardLinesRequested(const QSet<int> &lines);
 
 protected:

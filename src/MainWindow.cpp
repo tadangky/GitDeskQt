@@ -429,6 +429,11 @@ void MainWindow::setupActions()
         m_diff->setSplit(m_actSplitDiff->isChecked());
     });
     m_actSplitDiff->setCheckable(true);
+    m_actWrapDiff = make(tr("Wrap long lines in diffs"), QKeySequence(Qt::ALT | Qt::Key_Z), [this] {
+        DiffView::setWrapLines(m_actWrapDiff->isChecked());
+    });
+    m_actWrapDiff->setCheckable(true);
+    m_actWrapDiff->setChecked(DiffView::wrapLines());
     m_actGroupFolders = make(tr("Group files by folder"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_L), [this] {
         setGroupByFolder(m_actGroupFolders->isChecked());
     });
@@ -487,6 +492,7 @@ void MainWindow::setupMenus()
     theme->addAction(m_actThemeLight);
     theme->addAction(m_actThemeDark);
     view->addAction(m_actSplitDiff);
+    view->addAction(m_actWrapDiff);
     view->addAction(m_actGroupFolders);
 
     auto *repo = menuBar()->addMenu(tr("&Repository"));
@@ -861,6 +867,7 @@ void MainWindow::setupUi()
     connect(m_diff, &DiffView::excludedLinesChanged, this, &MainWindow::onExcludedLinesChanged);
     connect(m_diff, &DiffView::discardLinesRequested, this, &MainWindow::discardLines);
     connect(m_diff, &DiffView::optionsChanged, this, &MainWindow::reshowDiff);
+    connect(m_diff, &DiffView::wrapChanged, m_actWrapDiff, &QAction::setChecked);
     connect(m_diff, &DiffView::splitChanged, this, [this](bool split) {
         QSettings().setValue(QStringLiteral("splitDiff"), split);
         if (m_actSplitDiff)
