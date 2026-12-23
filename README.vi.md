@@ -125,7 +125,7 @@ Cài đặt, git config và HOME được chuyển sang thư mục tạm; không
   push), mở repo trên trình duyệt (Ctrl+Shift+G) và tạo pull / merge request cho branch hiện tại (Ctrl+R).
 - Chỉnh git config cho cả máy (File → Git settings for this computer…, Ctrl+,) và cho từng repo
   (Repository → Repository git settings…): tên/email, line ending, kiểu pull và mọi key khác
-- Tự refresh khi cửa sổ được focus lại (F5 để refresh tay)
+- Tự refresh khi cửa sổ được focus lại hoặc khi đổi tab (F5 để refresh tay)
 
 ## Dữ liệu được lưu ở đâu
 

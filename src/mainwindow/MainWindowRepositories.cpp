@@ -28,6 +28,7 @@
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTabWidget>
+#include <QTimer>
 #include <QToolButton>
 #include <QUrl>
 #include <memory>
@@ -235,10 +236,17 @@ void MainWindow::checkLfs()
     });
 }
 
+void MainWindow::refreshSoon(int ms)
+{
+    if (!m_repo.isEmpty() && (!m_refreshTimer->isActive() || m_refreshTimer->remainingTime() > ms))
+        m_refreshTimer->start(ms);
+}
+
 void MainWindow::refresh()
 {
     if (m_repo.isEmpty())
         return;
+    m_refreshTimer->stop();
     m_lastRefresh.restart();
     const int gen = ++m_refreshGen;
     const QString repo = m_repo;

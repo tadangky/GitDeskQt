@@ -137,6 +137,7 @@ private slots:
     void longTextKeepsWindowOnScreen();
     void longErrorFitsOnScreen();
     void closeGitSettingsWhileLoading();
+    void newCommitsShowUp();
     void syntaxScanner();
     void syntaxColours();
     void syntaxLargeDiffIsFast();
@@ -2404,6 +2405,42 @@ void OperationsTest::closeGitSettingsWhileLoading()
 }
 
 // ───────────────────────────── syntax colours, search, patches ─────────────────────────────
+
+// Commits must appear without F5, whoever made them.
+void OperationsTest::newCommitsShowUp()
+{
+    auto newest = [this] { return m_w->m_historyList->count() ? m_w->m_historyList->item(0)->text() : QString(); };
+    // Made in the app.
+    m_w->m_tabs->setCurrentIndex(0);
+    write(m_repo, QStringLiteral("a.txt"), "in the app\n");
+    QVERIFY(waitChanges(1));
+    setSummary(QStringLiteral("In the app"));
+    m_w->commit();
+    QVERIFY(waitIdle());
+    m_w->m_tabs->setCurrentIndex(1);
+    QTRY_COMPARE_WITH_TIMEOUT(newest(), QStringLiteral("In the app"), 5000);
+
+    // Made by another program while this window stays the active one: changing tabs is enough.
+    QVERIFY(waitIdle());
+    QTest::qWait(1700);
+    commitFile(m_repo, QStringLiteral("b.txt"), "b\n", QStringLiteral("Elsewhere"));
+    m_w->m_tabs->setCurrentIndex(0);
+    m_w->m_tabs->setCurrentIndex(1);
+    QTRY_COMPARE_WITH_TIMEOUT(newest(), QStringLiteral("Elsewhere"), 5000);
+
+    // Coming back to the window just after a refresh: later, but not never.
+    QVERIFY(waitIdle());
+    m_w->refresh();
+    QVERIFY(waitIdle());
+    m_w->m_lastRefresh.restart();
+    commitFile(m_repo, QStringLiteral("b.txt"), "c\n", QStringLiteral("Right after"));
+    m_w->activateWindow();
+    QVERIFY(QTest::qWaitForWindowActive(m_w));
+    m_w->m_lastRefresh.restart();
+    QEvent back(QEvent::ActivationChange);
+    QCoreApplication::sendEvent(m_w, &back);
+    QTRY_COMPARE_WITH_TIMEOUT(newest(), QStringLiteral("Right after"), 5000);
+}
 
 void OperationsTest::syntaxScanner()
 {

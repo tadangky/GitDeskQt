@@ -727,6 +727,9 @@ void MainWindow::setupUi()
     m_historySplitter->setStretchFactor(0, 3);
     m_historySplitter->setStretchFactor(1, 2);
 
+    m_refreshTimer = new QTimer(this);
+    m_refreshTimer->setSingleShot(true);
+    connect(m_refreshTimer, &QTimer::timeout, this, &MainWindow::refresh);
     m_selectTimer = new QTimer(this);
     m_selectTimer->setSingleShot(true);
     m_selectTimer->setInterval(90);
@@ -748,6 +751,7 @@ void MainWindow::setupUi()
             m_commitHeader->updateTimes();
             onCommitSelected();
         }
+        refreshSoon(100); // another program may have committed while this window was the active one
     });
 
     // ── diff ──
@@ -1030,9 +1034,12 @@ void MainWindow::closeEvent(QCloseEvent *e)
 void MainWindow::changeEvent(QEvent *e)
 {
     // Like other desktop git clients: refresh when the window regains focus.
-    if (e->type() == QEvent::ActivationChange && isActiveWindow() && !m_repo.isEmpty()
-        && (!m_lastRefresh.isValid() || m_lastRefresh.elapsed() > 1500)) {
-        refresh();
+    if (e->type() == QEvent::ActivationChange && isActiveWindow() && !m_repo.isEmpty()) {
+        const qint64 since = m_lastRefresh.isValid() ? m_lastRefresh.elapsed() : 1500;
+        if (since >= 1500)
+            refresh();
+        else
+            refreshSoon(int(1500 - since)); // put off, not left out: something may have changed since
     }
     QMainWindow::changeEvent(e);
 }

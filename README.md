@@ -122,7 +122,7 @@ Settings, git config and HOME are redirected to a temporary folder; nothing of y
 - **Push preview**: the commits and their changes are shown before they are pushed
   (Repository → Show commits before pushing turns it off)
 - Light, dark or system theme (View → Theme); the Windows title bar follows the theme
-- Refreshes automatically when the window regains focus (F5 to refresh manually)
+- Refreshes automatically when the window regains focus or you change tabs (F5 to refresh manually)
 - **GitHub / GitLab accounts** (File → Accounts…), including self-hosted GitHub Enterprise / GitLab,
   connected with a personal access token. The token is stored only in the system credential store
   (Windows Credential Manager, Secret Service / KWallet, macOS Keychain) via QtKeychain and is used for

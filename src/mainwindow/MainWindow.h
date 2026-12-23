@@ -94,6 +94,7 @@ private:
     // refresh
     void refresh();
     void refreshAll();
+    void refreshSoon(int ms);
     void applyStatus(const QByteArray &raw);
     void loadHistory();
     void applyHistory(const QByteArray &raw);
@@ -375,6 +376,7 @@ private:
     QByteArray m_trackKey;     // m_refsKey that m_ahead / m_behind belong to
     QByteArray m_logKey;       // logKey() of the listed commits
     QTimer *m_selectTimer = nullptr;
+    QTimer *m_refreshTimer = nullptr;
     QElapsedTimer m_lastSelect;
     QString m_logScope;        // empty = current branch, "*" = all branches, else a full ref name
     LogFilter m_logFilter;
