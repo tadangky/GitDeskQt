@@ -2,6 +2,8 @@
 
 #include <QColor>
 
+class QWidget;
+
 struct ThemeColors
 {
     bool dark = true;
@@ -20,6 +22,8 @@ struct ThemeColors
 namespace Theme {
 enum class Mode { System, Light, Dark };
 
+// Popups with rounded corners: hides the corners and the shadow of the square window. Call before it is shown.
+void makeRoundedPopup(QWidget *w);
 void apply(Mode mode);
 Mode mode();
 const ThemeColors &colors();

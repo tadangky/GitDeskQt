@@ -1,9 +1,12 @@
 #include "Theme.h"
 
 #include <QApplication>
+#include <QEvent>
+#include <QMenu>
 #include <QOperatingSystemVersion>
 #include <QPalette>
 #include <QStyleHints>
+#include <QWidget>
 
 namespace {
 
@@ -119,6 +122,8 @@ QListWidget::item:hover:!selected { background: @hover@; }
 #commitHeader, #commitHeaderScroll { background: @window@; }
 QSplitter#commitSplitter::handle:vertical { height: 6px; background: @window@; border-bottom: 1px solid @border@; }
 QSplitter#commitSplitter::handle:vertical:hover { background: @accent@; }
+#aboutName { font-size: 17pt; font-weight: 600; }
+#aboutVersion, #aboutDetails { color: @muted@; }
 #commitSubject { font-size: 13pt; font-weight: 600; }
 #commitBody { color: @text@; }
 #commitSha { font-family: "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace; color: @muted@; }
@@ -134,7 +139,7 @@ QLineEdit:hover, QPlainTextEdit:hover, QComboBox:hover { border-color: @text@; }
 QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus { border: 2px solid @accent@; padding: 6px 9px; }
 QLineEdit:disabled, QPlainTextEdit:disabled, QComboBox:disabled { border-color: @border@; color: @muted@; }
 QComboBox::drop-down { border: none; width: 24px; }
-QComboBox QAbstractItemView { background: @raised@; border: 1px solid @border@; border-radius: 8px;
+QComboBox QAbstractItemView { background: @raised@; border: 1px solid @border@;
     selection-background-color: @selection@; selection-color: @text@; padding: 4px; }
 UnifiedDiffView { background: @window@; border: none; border-radius: 0; padding: 0; }
 #diffHeader { background: @window@; border-bottom: 1px solid @border@; }
@@ -199,7 +204,7 @@ QRadioButton::indicator { width: 14px; height: 14px; border: 2px solid @muted@; 
 QRadioButton::indicator:checked { border-color: @accent@; background: qradialgradient(cx:0.5, cy:0.5, radius:0.5,
     fx:0.5, fy:0.5, stop:0 @accent@, stop:0.45 @accent@, stop:0.5 transparent); }
 
-QToolTip { background: @text@; color: @window@; border: none; padding: 6px 8px; border-radius: 4px; }
+QToolTip { background: @text@; color: @window@; border: none; padding: 6px 8px; }
 
 QTableWidget, QTableView { background: @input@; border: 1px solid @border@; border-radius: 12px;
     gridline-color: @border@; selection-background-color: @selection@; selection-color: @text@; }
@@ -254,8 +259,44 @@ QPalette palette(const ThemeColors &c)
 
 namespace Theme {
 
+void makeRoundedPopup(QWidget *w)
+{
+    if (w->testAttribute(Qt::WA_WState_Created))
+        return; // too late: the native window exists
+#ifdef Q_OS_WIN
+    // Windows draws its popup shadow for the full rectangle, which shows below the rounded corners.
+    w->setWindowFlag(Qt::NoDropShadowWindowHint);
+    // Without this flag Windows ignores the transparency and paints the corners black.
+    w->setWindowFlag(Qt::FramelessWindowHint);
+#endif
+    // X11 without a compositor would paint the corners black: keep them filled there.
+    if (QGuiApplication::platformName() != QLatin1String("xcb"))
+        w->setAttribute(Qt::WA_TranslucentBackground);
+}
+
+namespace {
+// Every menu, the context menus of text fields included.
+class MenuCorners : public QObject
+{
+public:
+    using QObject::QObject;
+    bool eventFilter(QObject *o, QEvent *e) override
+    {
+        if (e->type() == QEvent::Polish)
+            if (auto *menu = qobject_cast<QMenu *>(o))
+                makeRoundedPopup(menu);
+        return false;
+    }
+};
+} // namespace
+
 void apply(Mode mode)
 {
+    static MenuCorners *corners = nullptr;
+    if (!corners) {
+        corners = new MenuCorners(qApp);
+        qApp->installEventFilter(corners);
+    }
     static bool applying = false;
     if (applying)
         return;

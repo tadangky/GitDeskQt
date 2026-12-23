@@ -70,6 +70,7 @@ Cài đặt, git config và HOME được chuyển sang thư mục tạm; không
 - Tab **Changes**: file thay đổi kèm checkbox, commit chỉ những file được chọn (Ctrl+Enter),
   discard (file mới vào Trash/Recycle Bin), thêm vào .gitignore
 - Tab **History**: 500 commit gần nhất, xem file và diff từng commit, copy SHA, revert, tạo branch từ commit
+  **View → Date format** chọn cách hiện ngày giờ của commit: mẫu có sẵn hoặc tự nhập (ví dụ `dd/MM/yyyy HH:mm`)
 - Diff có hai chế độ **Unified** và **Split** (hai cột song song). Chuyển bằng nút trên đầu khung diff
   hoặc Ctrl+Shift+D. Chế độ Split ghép cặp dòng bị xóa với dòng được thêm và tô đậm phần thay đổi
   trong dòng. Khung diff có số dòng cũ/mới và tổng số dòng +/−.

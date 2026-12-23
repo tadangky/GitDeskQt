@@ -357,6 +357,15 @@ MainWindow::MainWindow(const QString &initialRepo, bool restoreLast, QWidget *pa
             });
     });
 #endif
+    auto *clock = new QTimer(this);
+    clock->setObjectName(QStringLiteral("relativeTimeTimer"));
+    connect(clock, &QTimer::timeout, this, [this] {
+        if (!isVisible() || isMinimized())
+            return;
+        m_commitHeader->updateTimes();
+        updateSyncButton(); // "Last fetched 5 min ago"
+    });
+    clock->start(30000);
     connect(m_git, &GitRunner::busyChanged, m_busy, &QWidget::setVisible);
     connect(m_git, &GitRunner::progress, m_statusLabel, &QLabel::setText);
 }
@@ -491,6 +500,23 @@ void MainWindow::setupMenus()
     theme->addAction(m_actThemeSystem);
     theme->addAction(m_actThemeLight);
     theme->addAction(m_actThemeDark);
+    auto *dates = view->addMenu(tr("Date format"));
+    auto *dateGroup = new QActionGroup(this);
+    for (const QString &f : {GitParse::kDefaultDateFormat, QStringLiteral("dd/MM/yyyy HH:mm"), QStringLiteral("MM/dd/yyyy h:mm AP"),
+                             QStringLiteral("dd.MM.yyyy HH:mm"), QStringLiteral("d MMM yyyy HH:mm"),
+                             QStringLiteral("ddd dd/MM/yyyy HH:mm:ss"), GitParse::kSystemDateFormat}) {
+        QAction *a = dates->addAction(QString(), this, [this, f] { setDateFormat(f); });
+        a->setData(f);
+        m_dateFormatActions << a;
+    }
+    dates->addSeparator();
+    m_dateFormatActions << dates->addAction(QString(), this, &MainWindow::chooseDateFormat);
+    for (QAction *a : std::as_const(m_dateFormatActions)) {
+        a->setCheckable(true);
+        dateGroup->addAction(a);
+    }
+    connect(dates, &QMenu::aboutToShow, this, &MainWindow::updateDateFormatMenu); // examples show the current time
+    updateDateFormatMenu();
     view->addAction(m_actSplitDiff);
     view->addAction(m_actWrapDiff);
     view->addAction(m_actGroupFolders);
@@ -540,12 +566,50 @@ void MainWindow::setupMenus()
     branch->addAction(m_actDeleteBranch);
 
     auto *help = menuBar()->addMenu(tr("&Help"));
-    help->addAction(tr("About"), this, [this] {
-        QMessageBox::about(this, tr("About GitDesk Qt"),
-                           tr("<b>GitDesk Qt</b> %1<br>A lightweight Git client written in C++/Qt %2.<br>"
-                              "Uses the git command line under the hood.")
-                               .arg(QStringLiteral(GITDESK_VERSION), QString::fromLatin1(qVersion())));
+    help->addAction(tr("About GitDesk Qt"), this, &MainWindow::showAbout);
+}
+
+void MainWindow::showAbout()
+{
+    QDialog dlg(this);
+    dlg.setObjectName(QStringLiteral("about"));
+    dlg.setWindowTitle(tr("About GitDesk Qt"));
+    auto *box = new QVBoxLayout(&dlg);
+    box->setContentsMargins(40, 28, 40, 24);
+    box->setSpacing(4);
+    box->setSizeConstraint(QLayout::SetFixedSize);
+
+    auto addLabel = [&](const QString &text, const char *name) {
+        auto *l = new QLabel(text);
+        l->setObjectName(QLatin1String(name));
+        l->setTextFormat(Qt::PlainText);
+        l->setAlignment(Qt::AlignCenter);
+        box->addWidget(l);
+        return l;
+    };
+    auto *icon = addLabel(QString(), "aboutIcon");
+    icon->setPixmap(QIcon(QStringLiteral(":/ui/icons/gitdesk-qt-256.png")).pixmap(QSize(72, 72), devicePixelRatioF()));
+    box->addSpacing(8);
+    addLabel(QStringLiteral("GitDesk Qt"), "aboutName");
+    addLabel(tr("Version %1").arg(QStringLiteral(GITDESK_VERSION)), "aboutVersion")->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    box->addSpacing(12);
+    addLabel(tr("A fast, native Git client"), "aboutTagline");
+    const QString qt = QStringLiteral("Qt %1").arg(QString::fromLatin1(qVersion()));
+    auto *details = addLabel(qt, "aboutDetails");
+    details->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    // Fills in when git answers; the dialog may be closed by then.
+    m_git->run(QString(), {QStringLiteral("--version")}, [details = QPointer<QLabel>(details), qt](const GitResult &r) {
+        if (details && r.ok())
+            details->setText(qt + QStringLiteral("  ·  ") + r.outText().trimmed().replace(QLatin1String("git version"), QLatin1String("Git")));
     });
+    box->addSpacing(20);
+    auto *close = new QPushButton(tr("Close"));
+    close->setObjectName(QStringLiteral("primary"));
+    close->setDefault(true);
+    close->setMinimumWidth(110);
+    connect(close, &QPushButton::clicked, &dlg, &QDialog::accept);
+    box->addWidget(close, 0, Qt::AlignHCenter);
+    dlg.exec();
 }
 
 QWidget *MainWindow::createWelcomePage()
@@ -855,8 +919,10 @@ void MainWindow::setupUi()
         m_commitHeaderScroll->setVisible(i == 1 && !m_selectedCommit.isEmpty() && !m_historyList->selectedItems().isEmpty());
         if (i == 0)
             showChangeDiff(currentChangeIndex(), false);
-        else
+        else {
+            m_commitHeader->updateTimes();
             onCommitSelected();
+        }
     });
 
     // ── diff ──
@@ -930,6 +996,78 @@ void MainWindow::setupUi()
     statusBar()->addPermanentWidget(m_busy);
 
     resize(1280, 800);
+}
+
+void MainWindow::updateDateFormatMenu()
+{
+    const QString current = GitParse::dateFormat();
+    const QDateTime now = QDateTime::currentDateTime();
+    bool preset = false;
+    for (QAction *a : std::as_const(m_dateFormatActions)) {
+        const QString f = a->data().toString();
+        if (f.isEmpty()) { // the last one
+            const QString text = preset ? tr("Custom…") : tr("Custom: %1…").arg(GitParse::formatDate(now, current));
+            a->setText(QString(text).replace(QLatin1Char('&'), QLatin1String("&&")));
+            a->setChecked(!preset);
+            continue;
+        }
+        a->setText(QStringLiteral("%1   (%2)").arg(GitParse::formatDate(now, f), f == GitParse::kSystemDateFormat ? tr("system format") : f));
+        a->setChecked(f == current);
+        preset = preset || f == current;
+    }
+}
+
+void MainWindow::setDateFormat(const QString &format)
+{
+    GitParse::setDateFormat(format);
+    for (const QPointer<MainWindow> &w : std::as_const(allWindows())) {
+        if (!w)
+            continue;
+        for (int i = 0; i < w->m_historyList->count(); ++i) {
+            QListWidgetItem *item = w->m_historyList->item(i);
+            item->setData(CommitDelegate::TimeRole, GitParse::dateTime(item->data(CommitDelegate::DateRole).toString()));
+        }
+        w->m_commitHeader->updateTimes();
+        w->updateSyncButton();
+        w->updateDateFormatMenu();
+    }
+}
+
+void MainWindow::chooseDateFormat()
+{
+    updateDateFormatMenu(); // the click ticked "Custom…"; nothing is chosen yet
+    QDialog dlg(this);
+    dlg.setWindowTitle(tr("Date format"));
+    auto *box = new QVBoxLayout(&dlg);
+    auto *edit = new QLineEdit;
+    const QString current = GitParse::dateFormat();
+    edit->setText(current == GitParse::kSystemDateFormat ? GitParse::kDefaultDateFormat : current);
+    edit->setAccessibleName(tr("Date format"));
+    auto *preview = new QLabel;
+    preview->setTextFormat(Qt::PlainText);
+    auto *help = new QLabel(tr("dd day   MM month   yyyy year   ddd weekday   MMM month name\n"
+                               "HH hour (24 h)   h hour with AP (AM/PM)   mm minutes   ss seconds\n"
+                               "Put other words in single quotes: 'at' HH:mm"));
+    help->setTextFormat(Qt::PlainText);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    box->addWidget(edit);
+    box->addWidget(preview);
+    box->addWidget(help);
+    box->addWidget(buttons);
+    auto check = [=] {
+        const QString f = edit->text().trimmed();
+        const bool ok = GitParse::isValidDateFormat(f);
+        preview->setText(ok ? tr("Example: %1").arg(GitParse::formatDate(QDateTime::currentDateTime(), f))
+                            : tr("This format does not show a date, or is too long"));
+        buttons->button(QDialogButtonBox::Ok)->setEnabled(ok);
+    };
+    connect(edit, &QLineEdit::textChanged, &dlg, check);
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    check();
+    edit->selectAll();
+    if (dlg.exec() == QDialog::Accepted)
+        setDateFormat(edit->text().trimmed());
 }
 
 void MainWindow::setTheme(Theme::Mode mode)
@@ -1786,8 +1924,10 @@ void MainWindow::applyHistory(const QByteArray &raw)
     QVector<CommitInfo> commits = GitParse::log(raw);
     // Includes decorations, so a new tag or a moved branch also refreshes the list.
     const QString key = commits.isEmpty() ? QString() : QString::number(qHash(raw)) + QLatin1Char(':') + QString::number(raw.size());
-    if (key == m_historyKey)
+    if (key == m_historyKey) {
+        m_commitHeader->updateTimes(); // same commits, but time has passed
         return;
+    }
     m_historyKey = key;
     m_commits = std::move(commits);
 
@@ -1798,7 +1938,8 @@ void MainWindow::applyHistory(const QByteArray &raw)
         auto *item = new QListWidgetItem(c.subject);
         item->setData(CommitDelegate::ShaRole, c.sha);
         item->setData(CommitDelegate::AuthorRole, c.author);
-        item->setData(CommitDelegate::TimeRole, GitParse::relativeTime(c.date));
+        item->setData(CommitDelegate::DateRole, c.date);
+        item->setData(CommitDelegate::TimeRole, GitParse::dateTime(c.date));
         item->setData(CommitDelegate::ShortShaRole, c.shortSha);
         item->setData(CommitDelegate::RefsRole, c.refs);
         item->setToolTip(QStringLiteral("%1\n%2 <%3>\n%4").arg(c.sha, c.author, c.email, c.date));

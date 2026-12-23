@@ -8,16 +8,19 @@
 // The watcher also checks every dialog it sees for clipped text (a button or label narrower than its
 // text) and saves a screenshot of it in the folder printed at start-up.
 
+#include "CommitHeader.h"
 #include "DiffView.h"
 #include "GitConfigDialog.h"
 #include "GitRunner.h"
 #include "MainWindow.h"
 #include "Theme.h"
+#include "Widgets.h"
 
 #include <QAbstractButton>
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -83,6 +86,10 @@ private slots:
     void reorderCommitsByDragging();
     void squashMerge();
     void historyFilter();
+    void commitTimesStayCurrent();
+    void chooseDateFormat();
+    void popupsHaveCleanCorners();
+    void aboutDialog();
     void lfsAndSubmoduleDiffs();
     void longTextKeepsWindowOnScreen_data();
     void longTextKeepsWindowOnScreen();
@@ -1397,6 +1404,195 @@ void OperationsTest::historyFilter()
     m_w->m_historySearch->clear();
     QCOMPARE(visible().size(), 4);
     QVERIFY(m_w->m_historyList->dragEnabled());
+}
+
+void OperationsTest::commitTimesStayCurrent()
+{
+    commitFile(m_repo, QStringLiteral("t1.txt"), "1\n", QStringLiteral("Timed commit"));
+    git(m_repo, {QStringLiteral("tag"), QStringLiteral("v1")});
+    git(m_repo, {QStringLiteral("branch"), QStringLiteral("feature/a-rather-long-branch-name")});
+    m_w->refresh();
+    QVERIFY(waitIdle());
+    m_w->m_tabs->setCurrentIndex(1);
+    QTRY_COMPARE_WITH_TIMEOUT(m_w->m_historyList->count(), 2, 10000);
+    QVERIFY(waitIdle());
+    m_w->m_historyList->setCurrentRow(0);
+    QTRY_COMPARE_WITH_TIMEOUT(m_w->m_commitHeader->sha(), git(m_repo, {QStringLiteral("rev-parse"), QStringLiteral("HEAD")}).trimmed(), 10000);
+    QVERIFY(waitIdle());
+    auto *meta = m_w->findChild<QLabel *>(QStringLiteral("commitMeta"));
+    QVERIFY(meta);
+
+    // The exact local date and time, in the list and in the commit header.
+    const QDateTime when = QDateTime::fromString(git(m_repo, {QStringLiteral("log"), QStringLiteral("-1"), QStringLiteral("--format=%aI")}).trimmed(),
+                                                 Qt::ISODate).toLocalTime();
+    QVERIFY(when.isValid());
+    QCOMPARE(m_w->m_historyList->item(0)->data(CommitDelegate::TimeRole).toString(), when.toString(QStringLiteral("yyyy-MM-dd HH:mm")));
+    QVERIFY2(meta->text().contains(when.toString(QStringLiteral("yyyy-MM-dd HH:mm"))), qPrintable(meta->text()));
+    shot(m_w, QStringLiteral("history-dates"));
+
+    // Plays the passing of time: "5 min ago" in the header is out of date, the commit is the same.
+    const QString stale = QStringLiteral("stale");
+    m_w->m_tabs->setCurrentIndex(0);
+    meta->setText(stale);
+    m_w->m_tabs->setCurrentIndex(1);
+    QVERIFY(meta->text() != stale); // at once, without waiting for git
+    QVERIFY(waitIdle());
+
+    // While the window just stays open.
+    auto *clock = m_w->findChild<QTimer *>(QStringLiteral("relativeTimeTimer"));
+    QVERIFY(clock && clock->isActive());
+    meta->setText(stale);
+    clock->setInterval(10);
+    QTRY_VERIFY_WITH_TIMEOUT(meta->text() != stale, 5000);
+}
+
+void OperationsTest::chooseDateFormat()
+{
+    // Whatever happens below, the other tests get the default back.
+    const auto restore = qScopeGuard([] { GitParse::setDateFormat(GitParse::kDefaultDateFormat); });
+    m_w->m_tabs->setCurrentIndex(1);
+    QTRY_COMPARE_WITH_TIMEOUT(m_w->m_historyList->count(), 1, 10000);
+    m_w->m_historyList->setCurrentRow(0);
+    const QString head = git(m_repo, {QStringLiteral("rev-parse"), QStringLiteral("HEAD")});
+    QTRY_COMPARE_WITH_TIMEOUT(m_w->m_commitHeader->sha(), head, 10000);
+    QVERIFY(waitIdle());
+    const QDateTime when = QDateTime::fromString(git(m_repo, {QStringLiteral("log"), QStringLiteral("-1"), QStringLiteral("--format=%aI")}),
+                                                 Qt::ISODate).toLocalTime();
+    auto *meta = m_w->findChild<QLabel *>(QStringLiteral("commitMeta"));
+    auto listTime = [this] { return m_w->m_historyList->item(0)->data(CommitDelegate::TimeRole).toString(); };
+    auto checkedFormat = [this] {
+        QStringList l;
+        for (QAction *a : std::as_const(m_w->m_dateFormatActions))
+            if (a->isChecked())
+                l << (a->data().toString().isEmpty() ? QStringLiteral("custom") : a->data().toString());
+        return l.join(QLatin1Char('|'));
+    };
+    QCOMPARE(checkedFormat(), GitParse::kDefaultDateFormat);
+
+    // Every ready-made format: shown at once in the list and the header, ticked, remembered.
+    for (QAction *a : m_w->m_dateFormatActions.mid(0, m_w->m_dateFormatActions.size() - 1)) {
+        const QString f = a->data().toString();
+        a->trigger();
+        const QString expected = f == GitParse::kSystemDateFormat ? QLocale().toString(when, QLocale::ShortFormat) : QLocale().toString(when, f);
+        QCOMPARE(listTime(), expected);
+        QVERIFY2(meta->text().contains(expected.toHtmlEscaped()), qPrintable(meta->text()));
+        QCOMPARE(checkedFormat(), f);
+        QCOMPARE(QSettings().value(QStringLiteral("dateFormat")).toString(), f);
+    }
+
+    // Custom: formats without a date cannot be accepted, cancelling changes nothing.
+    QAction *custom = m_w->m_dateFormatActions.last();
+    m_w->m_dateFormatActions[1]->trigger();
+    const QString before = listTime();
+    expect(QStringLiteral("date format, cancelled"), [](QWidget *w) {
+        auto *ok = w->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok);
+        auto *edit = w->findChild<QLineEdit *>();
+        QVERIFY(ok->isEnabled());
+        for (const QString &bad : {QString(), QStringLiteral("'words'"), QStringLiteral("--"), QStringLiteral("yyyy").repeated(30)}) {
+            edit->setText(bad);
+            QVERIFY2(!ok->isEnabled(), qPrintable(bad));
+        }
+        qobject_cast<QDialog *>(w)->reject();
+    });
+    custom->trigger();
+    QCOMPARE(listTime(), before);
+    QCOMPARE(checkedFormat(), QStringLiteral("dd/MM/yyyy HH:mm"));
+
+    expect(QStringLiteral("date format"), [](QWidget *w) {
+        w->findChild<QLineEdit *>()->setText(QStringLiteral("HH:mm 'on' dd-MM-yy"));
+        w->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok)->click();
+    });
+    custom->trigger();
+    QCOMPARE(listTime(), when.toString(QStringLiteral("HH:mm 'on' dd-MM-yy")));
+    QCOMPARE(checkedFormat(), QStringLiteral("custom"));
+    shot(m_w, QStringLiteral("history-custom-date"));
+
+    // Older commits, whose header shows no "… ago", follow the format too.
+    const QString old = QStringLiteral("2020-03-04T05:06:07Z");
+    QCOMPARE(GitParse::relativeTime(old), GitParse::dateTime(old));
+
+    // A rebuilt list uses the chosen format; a damaged setting falls back to the default.
+    commitFile(m_repo, QStringLiteral("d.txt"), "1\n", QStringLiteral("Another"));
+    m_w->refresh();
+    QTRY_COMPARE_WITH_TIMEOUT(m_w->m_historyList->count(), 2, 10000);
+    QVERIFY(listTime().contains(QLatin1String(" on ")));
+    QVERIFY(waitIdle());
+    GitParse::setDateFormat(QStringLiteral("''"));
+    QCOMPARE(GitParse::dateFormat(), GitParse::kDefaultDateFormat);
+}
+
+void OperationsTest::popupsHaveCleanCorners()
+{
+    m_pump.stop(); // the popups are closed here
+    const auto restart = qScopeGuard([this] { m_pump.start(25); });
+    // Something bright behind the popups: it must show through outside their rounded corners.
+    const QColor behind(255, 0, 255);
+    QWidget back;
+    back.setStyleSheet(QStringLiteral("background: #ff00ff"));
+    back.setGeometry(m_w->screen()->geometry());
+    back.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&back));
+
+    auto check = [&](QWidget *w, const QString &name) {
+        QTest::qWait(50);
+        const QRect g = w->geometry();
+        const QImage img = w->screen()->grabWindow(0, g.x(), g.y(), g.width(), g.height()).toImage();
+        shot(w, name);
+        for (const QPoint &p : {QPoint(0, 0), QPoint(img.width() - 1, 0), QPoint(0, img.height() - 1), QPoint(img.width() - 1, img.height() - 1)})
+            QVERIFY2(img.pixelColor(p) == behind, qPrintable(QStringLiteral("%1 (%2,%3): %4").arg(name).arg(p.x()).arg(p.y()).arg(img.pixelColor(p).name())));
+        QVERIFY2(img.pixelColor(img.width() / 2, 4) != behind, qPrintable(name)); // the popup itself is opaque
+#ifdef Q_OS_WIN
+        QVERIFY2(w->windowFlags().testFlag(Qt::NoDropShadowWindowHint), qPrintable(name));
+        // The offscreen platform does not need it, but real windows get black corners without it.
+        QVERIFY2(w->windowFlags().testFlag(Qt::FramelessWindowHint), qPrintable(name));
+#endif
+    };
+    int menus = 0;
+    for (QMenu *menu : m_w->findChildren<QMenu *>()) {
+        if (menu->actions().isEmpty())
+            continue;
+        menu->popup(QPoint(50, 20)); // the window behind does not reach the very top of the screen
+        check(menu, QStringLiteral("menu ") + menu->title());
+        menu->hide();
+        if (QTest::currentTestFailed())
+            return;
+        ++menus;
+    }
+    QVERIFY(menus >= 7);
+    for (QAbstractButton *b : {static_cast<QAbstractButton *>(m_w->m_repoButton), static_cast<QAbstractButton *>(m_w->m_branchButton)}) {
+        b->click();
+        QTRY_VERIFY_WITH_TIMEOUT(QApplication::activePopupWidget(), 5000);
+        QWidget *popup = QApplication::activePopupWidget();
+        check(popup, QStringLiteral("popup"));
+        popup->hide();
+        if (QTest::currentTestFailed())
+            return;
+    }
+}
+
+void OperationsTest::aboutDialog()
+{
+    for (const Theme::Mode mode : {Theme::Mode::Light, Theme::Mode::Dark}) {
+        m_w->setTheme(mode);
+        expect(QStringLiteral("about"), [this](QWidget *w) {
+            const auto close = qScopeGuard([w] { qobject_cast<QDialog *>(w)->reject(); }); // also when a check fails
+            QCOMPARE(w->objectName(), QStringLiteral("about"));
+            QVERIFY(!w->findChild<QLabel *>(QStringLiteral("aboutIcon"))->pixmap().isNull());
+            QVERIFY(w->findChild<QLabel *>(QStringLiteral("aboutVersion"))->text().contains(QStringLiteral(GITDESK_VERSION)));
+            auto *details = w->findChild<QLabel *>(QStringLiteral("aboutDetails"));
+            QTRY_VERIFY_WITH_TIMEOUT(details->text().contains(QLatin1String("Git ")), 10000);
+            QTest::qWait(50);
+            checkClipping(w, QStringLiteral("about"));
+            shot(w, QStringLiteral("about with git"));
+            w->findChild<QPushButton *>(QStringLiteral("primary"))->click();
+        });
+        m_w->showAbout();
+    }
+    // Closed before git answers.
+    expect(QStringLiteral("about, closed"), [](QWidget *w) { qobject_cast<QDialog *>(w)->reject(); });
+    m_w->showAbout();
+    QVERIFY(waitIdle());
+    m_w->setTheme(Theme::Mode::Light);
 }
 
 void OperationsTest::lfsAndSubmoduleDiffs()

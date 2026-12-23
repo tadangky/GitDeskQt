@@ -70,6 +70,10 @@ private:
     void saveSettings();
     void updateEnabled();
     void setTheme(Theme::Mode mode);
+    void setDateFormat(const QString &format);
+    void updateDateFormatMenu();
+    void chooseDateFormat();
+    void showAbout();
     void updateThemedIcons();
 
     // repositories
@@ -263,6 +267,7 @@ private:
     QAction *m_actThemeLight = nullptr;
     QAction *m_actThemeDark = nullptr;
     QAction *m_actSplitDiff = nullptr;
+    QList<QAction *> m_dateFormatActions; // data = format; the last one is "Custom…"
     QAction *m_actWrapDiff = nullptr;
     QAction *m_actGroupFolders = nullptr;
     QToolButton *m_groupButton = nullptr;

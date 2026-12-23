@@ -72,6 +72,7 @@ signals:
     void activated(const QString &data);
 
 protected:
+    void paintEvent(QPaintEvent *e) override;
     bool eventFilter(QObject *o, QEvent *e) override;
 
 private:
@@ -84,11 +85,11 @@ private:
     QVBoxLayout *m_footer = nullptr;
 };
 
-// History list: subject on top, author · time below, short SHA on the right.
+// History list: subject on top, author · date and time below, short SHA on the right.
 class CommitDelegate : public QStyledItemDelegate
 {
 public:
-    enum Roles { ShaRole = Qt::UserRole, AuthorRole = Qt::UserRole + 2, TimeRole, ShortShaRole, RefsRole = Qt::UserRole + 8 };
+    enum Roles { ShaRole = Qt::UserRole, AuthorRole = Qt::UserRole + 2, TimeRole, ShortShaRole, RefsRole = Qt::UserRole + 8, DateRole };
     using QStyledItemDelegate::QStyledItemDelegate;
     void paint(QPainter *p, const QStyleOptionViewItem &opt, const QModelIndex &idx) const override;
     QSize sizeHint(const QStyleOptionViewItem &opt, const QModelIndex &idx) const override;

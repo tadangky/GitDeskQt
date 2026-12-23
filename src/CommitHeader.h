@@ -29,6 +29,7 @@ class CommitHeader : public QFrame
 public:
     explicit CommitHeader(QWidget *parent = nullptr);
     void setCommit(const CommitDetails &d);
+    void updateTimes(); // "5 min ago" moves on while the commit stays shown
     QString sha() const { return m_details.sha; }
 
 signals:
@@ -39,6 +40,7 @@ protected:
 
 private:
     void render();
+    QString metaText() const;
 
     CommitDetails m_details;
     QWidget *m_avatar = nullptr;

@@ -70,7 +70,8 @@ Settings, git config and HOME are redirected to a temporary folder; nothing of y
   (Add remote / Publish branch / Pull ↓n / Push ↑n / Fetch, with "Last fetched …")
 - **Changes** tab: changed files with checkboxes; commit only the checked files (Ctrl+Enter);
   discard (new files go to the Trash / Recycle Bin); add to .gitignore
-- **History** tab: the latest 500 commits with their files and diffs; copy SHA, revert, create a branch from a commit
+- **History** tab: the latest 500 commits with their files and diffs; copy SHA, revert, create a branch from a commit.
+  **View → Date format** sets how commit dates are shown: a ready-made format or your own (e.g. `dd/MM/yyyy HH:mm`)
 - Diff: **Unified** or **Split** (side by side) view, switched with the header buttons or Ctrl+Shift+D.
   Split view pairs removed and added lines and highlights the part of the line that changed.
   The diff pane shows old and new line numbers and +/− counts.

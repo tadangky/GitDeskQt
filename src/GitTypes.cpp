@@ -6,6 +6,8 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QList>
+#include <QLocale>
+#include <QSettings>
 
 namespace GitParse {
 
@@ -76,6 +78,49 @@ QVector<CommitInfo> log(const QByteArray &raw)
     return list;
 }
 
+QString dateTime(const QString &isoDate)
+{
+    const QDateTime dt = QDateTime::fromString(isoDate, Qt::ISODate);
+    return dt.isValid() ? formatDate(dt.toLocalTime(), dateFormat()) : isoDate;
+}
+
+QString formatDate(const QDateTime &dt, const QString &format)
+{
+    return format == kSystemDateFormat ? QLocale().toString(dt, QLocale::ShortFormat) : QLocale().toString(dt, format);
+}
+
+bool isValidDateFormat(const QString &format)
+{
+    if (format == kSystemDateFormat)
+        return true;
+    // Two dates with nothing in common: a pattern without any date part gives the same text for both.
+    const QString a = formatDate(QDateTime(QDate(2001, 2, 3), QTime(4, 5, 6)), format);
+    const QString b = formatDate(QDateTime(QDate(2012, 11, 22), QTime(19, 38, 47)), format);
+    return a != b && qMax(a.size(), b.size()) <= 60 && !format.contains(QLatin1Char('\n'));
+}
+
+namespace {
+QString &currentDateFormat()
+{
+    static QString format = [] {
+        const QString f = QSettings().value(QStringLiteral("dateFormat"), kDefaultDateFormat).toString();
+        return isValidDateFormat(f) ? f : kDefaultDateFormat;
+    }();
+    return format;
+}
+} // namespace
+
+QString dateFormat()
+{
+    return currentDateFormat();
+}
+
+void setDateFormat(const QString &format)
+{
+    currentDateFormat() = isValidDateFormat(format) ? format : kDefaultDateFormat;
+    QSettings().setValue(QStringLiteral("dateFormat"), currentDateFormat());
+}
+
 QString relativeTime(const QString &isoDate)
 {
     const QDateTime dt = QDateTime::fromString(isoDate, Qt::ISODate);
@@ -91,7 +136,7 @@ QString relativeTime(const QString &isoDate)
         return tr("%1 h ago").arg(s / 3600);
     if (s < 86400 * 30)
         return tr("%1 days ago").arg(s / 86400);
-    return dt.toLocalTime().toString(QStringLiteral("yyyy-MM-dd"));
+    return dateTime(isoDate);
 }
 
 // Builds a patch (against HEAD) that contains only the picked lines of a one-file `git diff HEAD` output.

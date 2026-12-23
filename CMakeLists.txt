@@ -136,6 +136,7 @@ if(GITDESK_BUILD_TESTS)
         FILES
             resources/check.png
             resources/partial.png
+            resources/icons/gitdesk-qt-256.png
     )
     target_include_directories(GitDeskQtTests PRIVATE src)
     target_compile_definitions(GitDeskQtTests PRIVATE GITDESK_VERSION="${PROJECT_VERSION}")

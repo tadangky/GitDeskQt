@@ -16,6 +16,7 @@
 #include <QPainterPath>
 #include <QPushButton>
 #include <QScreen>
+#include <QStyleOption>
 #include <QVBoxLayout>
 
 // ─────────────────────────────── message boxes ───────────────────────────────
@@ -140,6 +141,7 @@ void HeaderButton::paintEvent(QPaintEvent *)
 PopupList::PopupList(const QString &title, QWidget *parent)
     : QFrame(parent, Qt::Popup)
 {
+    Theme::makeRoundedPopup(this);
     setAttribute(Qt::WA_StyledBackground);
     auto *v = new QVBoxLayout(this);
     v->setContentsMargins(10, 10, 10, 10);
@@ -166,6 +168,15 @@ PopupList::PopupList(const QString &title, QWidget *parent)
     connect(m_filter, &QLineEdit::textChanged, this, &PopupList::applyFilter);
     connect(m_list, &QListWidget::itemClicked, this, [this](QListWidgetItem *it) { activateRow(m_list->row(it)); });
     connect(m_list, &QListWidget::itemActivated, this, [this](QListWidgetItem *it) { activateRow(m_list->row(it)); });
+}
+
+void PopupList::paintEvent(QPaintEvent *)
+{
+    // Qt does not draw the style sheet background of a translucent window by itself.
+    QStyleOption opt;
+    opt.initFrom(this);
+    QPainter p(this);
+    style()->drawPrimitive(QStyle::PE_Widget, &opt, &p, this);
 }
 
 void PopupList::setItems(const QList<Item> &items)
@@ -325,7 +336,8 @@ void CommitDelegate::paint(QPainter *p, const QStyleOptionViewItem &opt, const Q
     p->drawText(QRect(r.left() + pad, top, textW, fmSub.height()), Qt::AlignLeft | Qt::AlignVCenter,
                 fmSub.elidedText(subject, Qt::ElideRight, textW));
 
-    // Branch / tag chips, right-aligned on the second line.
+    // Branch / tag chips, right-aligned on the second line; they shrink before they cover the date.
+    const int timeW = fmMeta.horizontalAdvance(time);
     const QStringList refs = idx.data(RefsRole).toStringList();
     int chipsLeft = r.right() - pad;
     const int line2 = top + fmSub.height() + 3;
@@ -338,8 +350,10 @@ void CommitDelegate::paint(QPainter *p, const QStyleOptionViewItem &opt, const Q
         ref.remove(QStringLiteral("HEAD -> "));
         if (ref == QLatin1String("HEAD"))
             continue;
-        const int w = qMin(fmMeta.horizontalAdvance(ref) + 12, 160);
-        if (chipsLeft - w < r.left() + pad + 80)
+        const int room = chipsLeft - (r.left() + pad + timeW + 8);
+        const int wanted = qMin(fmMeta.horizontalAdvance(ref) + 12, 160);
+        const int w = qMin(wanted, room);
+        if (w < qMin(wanted, 40))
             break;
         const QRect refChip(chipsLeft - w, line2, w, fmMeta.height());
         QColor bg = isTag ? c.warning : c.accentContainer;
@@ -355,8 +369,12 @@ void CommitDelegate::paint(QPainter *p, const QStyleOptionViewItem &opt, const Q
 
     p->setFont(metaFont);
     p->setPen(c.muted);
-    const QString meta = author + QStringLiteral("  \u2022  ") + time;
     const int metaW = chipsLeft - r.left() - pad - 4;
+    // A long author name is shortened, the date is always shown in full.
+    const QString sep = QStringLiteral("  \u2022  ");
+    const int authorW = metaW - timeW - fmMeta.horizontalAdvance(sep) - 2;
+    const QString who = fmMeta.elidedText(author, Qt::ElideRight, qMax(0, authorW));
+    const QString meta = who.size() > 1 ? who + sep + time : time;
     p->drawText(QRect(r.left() + pad, top + fmSub.height() + 3, metaW, fmMeta.height()), Qt::AlignLeft | Qt::AlignVCenter,
                 fmMeta.elidedText(meta, Qt::ElideRight, metaW));
     p->restore();

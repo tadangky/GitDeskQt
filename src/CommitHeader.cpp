@@ -146,6 +146,7 @@ CommitHeader::CommitHeader(QWidget *parent)
     auto *who = new QVBoxLayout;
     who->setSpacing(2);
     m_meta = new QLabel;
+    m_meta->setObjectName(QStringLiteral("commitMeta"));
     m_meta->setTextFormat(Qt::RichText);
     m_meta->setWordWrap(true);
     m_meta->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -190,11 +191,38 @@ void CommitHeader::setCommit(const CommitDetails &d)
     render();
 }
 
+void CommitHeader::updateTimes()
+{
+    if (m_details.sha.isEmpty())
+        return;
+    const QString meta = metaText();
+    if (m_meta->text() != meta) // setting it again would drop the user's text selection
+        m_meta->setText(meta);
+}
+
 void CommitHeader::changeEvent(QEvent *e)
 {
     if (e->type() == QEvent::PaletteChange || e->type() == QEvent::ApplicationPaletteChange)
         render(); // colours inside rich text come from the theme
     QFrame::changeEvent(e);
+}
+
+QString CommitHeader::metaText() const
+{
+    const CommitDetails &d = m_details;
+    const QString muted = Theme::colors().muted.name();
+    const QString date = GitParse::dateTime(d.authorDate);
+    QString when = tr("authored %1").arg(date);
+    if (const QString ago = GitParse::relativeTime(d.authorDate); ago != date) // old commits: the date only
+        when += QStringLiteral(" · ") + ago;
+    QString meta = QStringLiteral("<b>%1</b> <span style='color:%2'>&lt;%3&gt;</span><br>"
+                                  "<span style='color:%2'>%4</span>")
+                       .arg(d.author.toHtmlEscaped(), muted, d.authorEmail.toHtmlEscaped(),
+                            when.toHtmlEscaped());
+    if (d.committer != d.author || d.committerEmail != d.authorEmail)
+        meta += QStringLiteral("<br><span style='color:%1'>%2</span>")
+                    .arg(muted, tr("committed by %1, %2").arg(d.committer, GitParse::dateTime(d.committerDate)).toHtmlEscaped());
+    return meta;
 }
 
 void CommitHeader::render()
@@ -214,15 +242,8 @@ void CommitHeader::render()
     m_more->setText(m_expanded ? tr("Show less") : tr("Show all %n lines", nullptr, int(bodyLines.size())));
 
     static_cast<Avatar *>(m_avatar)->set(d.author, d.authorEmail);
-    QString meta = QStringLiteral("<b>%1</b> <span style='color:%2'>&lt;%3&gt;</span><br>"
-                                  "<span style='color:%2' title='%4'>%5 · %6</span>")
-                       .arg(d.author.toHtmlEscaped(), muted, d.authorEmail.toHtmlEscaped(),
-                            localDate(d.authorDate).toHtmlEscaped(), tr("authored %1").arg(GitParse::relativeTime(d.authorDate)),
-                            localDate(d.authorDate).toHtmlEscaped());
-    if (d.committer != d.author || d.committerEmail != d.authorEmail)
-        meta += QStringLiteral("<br><span style='color:%1'>%2</span>")
-                    .arg(muted, tr("committed by %1, %2").arg(d.committer, GitParse::relativeTime(d.committerDate)).toHtmlEscaped());
-    m_meta->setText(meta);
+    m_meta->setText(metaText());
+    m_meta->setToolTip(localDate(d.authorDate)); // in full, whatever the chosen format
 
     QStringList chips;
     for (QString ref : d.refs) {
