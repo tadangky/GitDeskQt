@@ -1,8 +1,10 @@
 #pragma once
 
 #include "diff/ImageDiffView.h"
+#include "diff/Syntax.h"
 
 #include <QAbstractScrollArea>
+#include <QBitArray>
 #include <QColor>
 #include <QFont>
 #include <QHash>
@@ -13,6 +15,7 @@
 #include <functional>
 
 class QLabel;
+class QLineEdit;
 class QStackedWidget;
 class QToolButton;
 
@@ -28,7 +31,41 @@ struct DiffColors
     QColor addedStrong, removedStrong;          // changed-word highlight
     QColor gutterAdded, gutterRemoved, gutter;  // line-number column
     QColor filler, number, border, text, selection;
+    QColor match, currentMatch;                 // search results
+    QColor syntax[Syntax::kKinds];              // by Syntax::Kind
     void update(const QPalette &pal);
+};
+
+// Language of a diff line and the highlighter's state before it, on the old and the new side.
+struct LineSyntax
+{
+    qint16 language = -1;
+    qint8 oldState = 0;
+    qint8 newState = 0;
+};
+
+// Text search in a diff. Each view lists its own matches, in reading order.
+struct DiffSearch
+{
+    struct Match
+    {
+        int row;   // unified: block, split: row
+        int side;  // split: 0 left, 1 right
+        int start; // character in the shown text
+    };
+    static constexpr int kMaxMatches = 10000;
+
+    QString text;
+    Qt::CaseSensitivity cs = Qt::CaseInsensitive;
+    QVector<Match> matches; // at most kMaxMatches
+    int current = -1;
+
+    // Start of every occurrence in `line`, from character `from`.
+    QVector<int> in(QStringView line, int from = 0) const;
+    void collect(QStringView line, int from, int row, int side);
+    // Makes the next (or previous) match current; the first step starts at `topRow`. Wraps around.
+    bool step(bool forward, int topRow);
+    bool isCurrent(int row, int side, int start) const;
 };
 
 // Unified view: the diff text as-is, with an old/new line-number gutter.
@@ -39,9 +76,13 @@ class UnifiedDiffView : public QPlainTextEdit
 public:
     explicit UnifiedDiffView(QWidget *parent = nullptr);
 
-    void setDiff(const QStringList &lines, const QVector<DiffLineRole> &roles, bool keepScroll);
+    void setDiff(const QStringList &lines, const QVector<DiffLineRole> &roles, const QVector<LineSyntax> &syntax, bool keepScroll);
     void clearDiff();
     void setWrap(bool on);
+
+    const DiffSearch &search() const { return m_search; }
+    void setSearch(const QString &text, Qt::CaseSensitivity cs);
+    void stepSearch(bool forward);
 
     int gutterWidth() const;
     void paintGutter(QPaintEvent *e);
@@ -65,10 +106,16 @@ protected:
 private:
     void classifyLines(const QVector<DiffLineRole> &roles);
     void layoutChildren();
+    int textStart(int block) const; // 1 after the +, - or space of a line of code
+    void colourVisibleLines();
+    void paintMatches(QPainter &p, const QTextBlock &b, const QPointF &topLeft) const;
 
     QWidget *m_gutter = nullptr;
     QVector<int> m_oldNo; // per block, 0 = none
     QVector<int> m_newNo;
+    QVector<LineSyntax> m_syntax;
+    QBitArray m_coloured; // blocks whose text colours are set (done when they are first shown)
+    DiffSearch m_search;
     int m_digits = 0;
     DiffColors m_c;
 };
@@ -82,10 +129,14 @@ class SplitDiffView : public QAbstractScrollArea
 public:
     explicit SplitDiffView(QWidget *parent = nullptr);
 
-    void setDiff(const QStringList &lines, const QVector<DiffLineRole> &roles, bool keepScroll);
+    void setDiff(const QStringList &lines, const QVector<DiffLineRole> &roles, const QVector<LineSyntax> &syntax, bool keepScroll);
     void clearDiff();
     void copySelection() const;
     void setWrap(bool on);
+
+    const DiffSearch &search() const { return m_search; }
+    void setSearch(const QString &text, Qt::CaseSensitivity cs);
+    void stepSearch(bool forward);
 
     const QSet<int> *excluded = nullptr;
     bool selectable = false;
@@ -114,6 +165,8 @@ private:
         int hlStart = -1;    // changed-word highlight (character range)
         int hlLen = 0;
         int src = -1;        // index of the line in the diff text
+        qint16 language = -1; // syntax colours: language and state before the line
+        qint8 state = 0;
         Type type = Filler;
     };
     struct Row
@@ -122,7 +175,7 @@ private:
         bool span = false;   // header/hunk/meta row drawn across both halves (text in l)
     };
 
-    void build(const QStringList &lines, const QVector<DiffLineRole> &roles);
+    void build(const QStringList &lines, const QVector<DiffLineRole> &roles, const QVector<LineSyntax> &syntax);
     void updateScrollBars();
     int rowHeight() const;
     int numberWidth() const;
@@ -133,9 +186,12 @@ private:
     int textWidth(bool span) const;
     QVector<int> wrapStarts(const QString &text, int width) const;
     int sideAt(int x) const;
-    void paintSide(QPainter &p, const Side &s, int x, int w, int y, int rowH, bool selected) const;
+    void paintSide(QPainter &p, const Side &s, int x, int w, int y, int rowH, bool selected, int row, int side) const;
+    void paintText(QPainter &p, const QString &text, int from, int to, int x, int lineTop, const QVector<Syntax::Span> &spans,
+                   int row, int side) const;
 
     QVector<Row> m_rows;
+    DiffSearch m_search;
     int m_digits = 0;
     int m_maxChars = 0;
     bool m_wrap = false;
@@ -183,6 +239,15 @@ public:
     static bool wrapLines();
     static void setWrapLines(bool on);
 
+    // Colours for keywords, strings and comments, by the file's name. Applies to every open diff.
+    static bool syntaxColours();
+    static void setSyntaxColours(bool on);
+
+    // Search in the diff: opens the bar, or goes to the next match when it is open.
+    void find();
+    void findStep(bool forward);
+    void closeFind();
+
 signals:
     void splitChanged(bool split);
     void excludedLinesChanged(const QSet<int> &lines);
@@ -192,8 +257,15 @@ signals:
 
 protected:
     void changeEvent(QEvent *e) override;
+    bool event(QEvent *e) override;
+    void keyPressEvent(QKeyEvent *e) override;
 
 private:
+    friend class OperationsTest;
+    QWidget *createFindBar();
+    void openFind();
+    void updateSearch();
+    void updateFindCount();
     void showCurrent(bool keepScroll);
     void updateStats();
     void toggleLine(int line);
@@ -203,6 +275,11 @@ private:
 
     QWidget *m_header = nullptr;
     QLabel *m_stats = nullptr;
+    QToolButton *m_findBtn = nullptr;
+    QWidget *m_findBar = nullptr;
+    QLineEdit *m_findEdit = nullptr;
+    QToolButton *m_findCase = nullptr;
+    QLabel *m_findCount = nullptr;
     QToolButton *m_optionsBtn = nullptr;
     QToolButton *m_unifiedBtn = nullptr;
     QToolButton *m_splitBtn = nullptr;

@@ -92,6 +92,11 @@ Cài đặt, git config và HOME được chuyển sang thư mục tạm; không
   khi đó có checkbox "một phần". Dùng được ở cả chế độ unified và split, cho file bị sửa.
 - **Amend** commit cuối (ô tick phía trên nút Commit, hoặc History → chuột phải commit trên cùng) và **undo**
   commit cuối (thay đổi và message quay lại ô commit); cả hai đều cảnh báo nếu commit đã được push
+- **Tìm trong diff**: F3, hoặc Ctrl+F khi đang ở trong khung diff (ở chỗ khác Ctrl+F là tìm commit). Enter / Shift+Enter
+  tới kết quả sau / trước, Esc để đóng
+- **Tô màu cú pháp** trong diff cho các ngôn ngữ phổ biến, theo tên file (tắt ở Options → Syntax colors)
+- **File patch**: chuột phải vào file thay đổi, changelist hoặc commit → Save as patch…; Repository → Apply patch… cho xem
+  trước nội dung, rồi chỉ sửa file hoặc tạo lại các commit kèm message và tác giả. Patch không khớp thì không file nào bị đổi
 - **Tag**: tạo tag (thường hoặc có chú thích) từ History, hiện thành nhãn; push hoặc xóa tag; push tất cả tag
 - **Cherry-pick** commit từ branch khác (Branch → Cherry-pick from branch…, tick chọn commit trong danh sách)
 - **Rebase** branch hiện tại lên branch khác (Branch → Rebase current branch onto…) và **force push with lease**
@@ -103,6 +108,8 @@ Cài đặt, git config và HOME được chuyển sang thư mục tạm; không
   lưu và đánh dấu đã giải quyết. Dùng cho file văn bản UTF-8 có kiểu xuống dòng đồng nhất
 - **Đồ thị nhánh**: danh sách trong History hiển thị nhánh hiện tại, tất cả nhánh hoặc một nhánh bất kỳ, có đường màu
   ở chỗ rẽ và gộp nhánh (View → Show branch graph in History). **Filter…** lọc theo tác giả, ngày, thư mục hoặc file
+- **Tìm commit theo nội dung code**: **Filter… → Code** liệt kê các commit thêm hoặc bỏ một đoạn chữ (`git log -S`, không
+  phân biệt hoa thường). Git phải đọc mọi thay đổi, nên với repo lớn hãy thêm đường dẫn hoặc ngày
 - **File history** và **Annotate** (chuột phải vào file trong Changes hoặc trong một commit): mọi commit đã sửa file, kể
   cả khi file đổi tên, và ai sửa từng dòng lần cuối; diff của commit đó hiện bên dưới, "Before this commit" để lùi tiếp
 - **Lấy lại một file** như tại commit bất kỳ, hoặc ngay trước commit đó (chuột phải vào file trong commit)
@@ -135,7 +142,8 @@ File → Open app settings folder mở thư mục này. Đặt biến môi trư�
 - Host chưa kết nối tài khoản thì dùng credential helper của git (Git Credential Manager, SSH key…).
 - Chưa tách được một commit; đoạn có merge commit thì không đổi thứ tự, sửa hoặc bỏ commit được.
 - Chọn từng dòng chỉ dùng cho file bị sửa (không áp dụng cho file mới, file bị xóa, file đổi tên) và không dùng khi đang merge.
-- Chưa có tô màu cú pháp.
+- Màu cú pháp do một bộ quét nhỏ có sẵn trong app (comment, chuỗi, số, từ khóa), không phân tích cú pháp đầy đủ. Annotate và
+  merge editor chưa có màu.
 
 ## Ghi chú bảo mật
 
@@ -151,12 +159,12 @@ File → Open app settings folder mở thư mục này. Đặt biến môi trư�
 
 | File | Vai trò |
 |---|---|
-| `src/git/` | Chạy git bất đồng bộ, parse output, tính đồ thị nhánh |
-| `src/diff/` | Khung diff (unified và split), xem ảnh, khung văn bản dùng cho Annotate và merge editor |
+| `src/git/` | Chạy git bất đồng bộ, parse output, đọc file patch, tính đồ thị nhánh |
+| `src/diff/` | Khung diff (unified và split), màu cú pháp (`Syntax.cpp`: mỗi ngôn ngữ một dòng trong bảng), xem ảnh, khung văn bản dùng cho Annotate và merge editor |
 | `src/dialogs/` | Cửa sổ clone, git settings, lịch sử file, annotate, merge editor |
 | `src/hosting/` | Tài khoản (QtKeychain), gọi API GitHub / GitLab, askpass và các hộp thoại liên quan |
 | `src/ui/` | Theme và stylesheet, icon vẽ bằng QPainter, widget và delegate dùng chung |
-| `src/mainwindow/` | Cửa sổ chính, mỗi file một mảng: `MainWindow` (bố cục, menu), `…Repositories` (mở, làm mới), `…Changes`, `…Changelists`, `…Commit`, `…History`, `…Files`, `…Rewrite`, `…Branches`, `…Conflicts`, `…Remote`; `…Shared` chứa hàm dùng chung |
+| `src/mainwindow/` | Cửa sổ chính, mỗi file một mảng: `MainWindow` (bố cục, menu), `…Repositories` (mở, làm mới), `…Changes`, `…Changelists`, `…Commit`, `…History`, `…Files`, `…Rewrite`, `…Branches`, `…Conflicts`, `…Patches`, `…Remote`; `…Shared` chứa hàm dùng chung |
 | `packaging/linux/` | File `.desktop` cho menu ứng dụng Linux |
 
 Mỗi tiến trình git tốn 30–70 ms trên Windows, nên khi làm mới, app đọc vị trí của HEAD, các nhánh và tag trước, và chỉ

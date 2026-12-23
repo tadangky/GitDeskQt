@@ -14,8 +14,10 @@
 #include "git/CommitGraph.h"
 #include "ui/CommitHeader.h"
 #include "diff/DiffView.h"
+#include "diff/Syntax.h"
 #include "dialogs/GitConfigDialog.h"
 #include "git/GitRunner.h"
+#include "git/Patch.h"
 #include "mainwindow/MainWindow.h"
 #include "dialogs/MergeEditor.h"
 #include "ui/Theme.h"
@@ -44,11 +46,20 @@
 #include <QStyleFactory>
 #include <QTabWidget>
 #include <QTemporaryDir>
+#include <QTextBlock>
 #include <QTimer>
 #include <QToolButton>
 #include <QtTest>
 
 #include <functional>
+
+#ifdef Q_OS_WIN
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#  include <tlhelp32.h>
+#endif
 
 // What a diff view shows: its text or its message.
 static QString shownText(const QWidget *diff)
@@ -126,6 +137,15 @@ private slots:
     void longTextKeepsWindowOnScreen();
     void longErrorFitsOnScreen();
     void closeGitSettingsWhileLoading();
+    void syntaxScanner();
+    void syntaxColours();
+    void syntaxLargeDiffIsFast();
+    void findInDiff();
+    void filterByCode();
+    void cancelEndsGit();
+    void patchOfChanges();
+    void patchOfCommits();
+    void patchParsing();
     void noClippedTextInDialogs();
 
 private:
@@ -2381,6 +2401,470 @@ void OperationsTest::closeGitSettingsWhileLoading()
         delete dlg;
     }
     QVERIFY(waitIdle());
+}
+
+// ───────────────────────────── syntax colours, search, patches ─────────────────────────────
+
+void OperationsTest::syntaxScanner()
+{
+    using Syntax::Kind;
+    // The scanned parts of a line as "kind:text".
+    auto parts = [](const char *file, const QString &line, int state = 0, int *next = nullptr) {
+        QVector<Syntax::Span> spans;
+        const int end = Syntax::scan(Syntax::languageFor(QString::fromLatin1(file)), line, state, &spans);
+        if (next)
+            *next = end;
+        QStringList out;
+        int last = 0;
+        for (const Syntax::Span &s : spans) {
+            if (s.start < last || s.length <= 0 || s.start + s.length > line.size())
+                out << QStringLiteral("BAD SPAN");
+            last = s.start + s.length;
+            out << QString(QLatin1Char("KSCNM"[int(s.kind)])) + QLatin1Char(':') + line.mid(s.start, s.length);
+        }
+        return out.join(QLatin1Char('|'));
+    };
+    QCOMPARE(parts("a.cpp", QStringLiteral("  return f(\"a // b\", 1'000, 'x'); // end")), QStringLiteral("K:return|S:\"a // b\"|N:1'000|S:'x'|C:// end"));
+    QCOMPARE(parts("a.h", QStringLiteral("#include <x>")), QStringLiteral("M:#include"));
+    QCOMPARE(parts("a.cpp", QStringLiteral("returned = x.default; s = \"a\\\"b\";")), QStringLiteral("S:\"a\\\"b\""));
+    int state = 0;
+    QCOMPARE(parts("a.cpp", QStringLiteral("int a; /* open"), 0, &state), QStringLiteral("K:int|C:/* open"));
+    QVERIFY(state != 0);
+    QCOMPARE(parts("a.cpp", QStringLiteral("close */ int b;"), state, &state), QStringLiteral("C:close */|K:int"));
+    QCOMPARE(state, 0);
+    QCOMPARE(parts("a.py", QStringLiteral("x = \"\"\"doc"), 0, &state), QStringLiteral("S:\"\"\"doc"));
+    QCOMPARE(parts("a.py", QStringLiteral("end\"\"\" # done"), state, &state), QStringLiteral("S:end\"\"\"|C:# done"));
+    QCOMPARE(parts("run.sh", QStringLiteral("if [ $# -gt 1 ]; then echo don't # no")), QStringLiteral("K:if|N:$#|N:1|K:then|C:# no"));
+    QCOMPARE(parts("a.rs", QStringLiteral("fn f<'a>(c: char) { 'x' }")), QStringLiteral("K:fn|K:char|S:'x'"));
+    QCOMPARE(parts("a.json", QStringLiteral("\"k\": \"v\", 12, true")), QStringLiteral("M:\"k\"|S:\"v\"|N:12|K:true"));
+    QCOMPARE(parts("a.yml", QStringLiteral("  - name: it's # c")), QStringLiteral("M:name|C:# c"));
+    QCOMPARE(parts("a.html", QStringLiteral("<a href=\"x\">if</a>")), QStringLiteral("M:<a|N:href|S:\"x\"|M:>|M:</a|M:>"));
+    QCOMPARE(parts("q.sql", QStringLiteral("SELECT 'it''s' -- c")), QStringLiteral("K:SELECT|S:'it'|S:'s'|C:-- c"));
+    QCOMPARE(parts("dir/CMakeLists.txt", QStringLiteral("SET(x ${y}) # c")), QStringLiteral("K:SET|N:${y}|C:# c"));
+    QCOMPARE(parts("notes.txt", QStringLiteral("return 1")), QString());
+    QCOMPARE(Syntax::languageFor(QStringLiteral("dir.cpp/file")), -1);
+
+    // No line may produce a bad span or hang, whatever the language and state.
+    const QStringList odd{QString(), QStringLiteral("\""), QStringLiteral("'"), QStringLiteral("\\"), QStringLiteral("\"\\"), QStringLiteral("$"),
+                          QStringLiteral("${"), QStringLiteral("@"), QStringLiteral("#"), QStringLiteral("<"), QStringLiteral("</"), QStringLiteral("1."),
+                          QStringLiteral("1..2"), QStringLiteral(":"), QStringLiteral("="), QStringLiteral("[a"), QStringLiteral("- "), QStringLiteral("- - x:"),
+                          QStringLiteral("漢字 = 'ế' 😀 /* \" */ `"), QStringLiteral("*/ --> ]] \"\"\" ''' `")};
+    for (const char *f : {"a.cpp", "a.cs", "a.java", "a.kt", "a.ts", "a.go", "a.rs", "a.swift", "a.dart", "a.php", "a.py", "a.rb", "a.sh", "a.ps1",
+                          "a.bat", "a.sql", "a.lua", "a.css", "a.xml", "a.json", "a.yml", "a.ini", "a.cmake", "Dockerfile", "Makefile", "a.proto"}) {
+        QVERIFY2(Syntax::languageFor(QString::fromLatin1(f)) >= 0, f);
+        for (const QString &line : odd)
+            for (int s : {0, 1, 2, 3, 9, 64})
+                QVERIFY2(!parts(f, line, s).contains(QStringLiteral("BAD")), f);
+    }
+
+    // A hunk that starts inside a comment.
+    const int cpp = Syntax::languageFor(QStringLiteral("a.cpp"));
+    const QString text = QStringLiteral("still a comment"), close = QStringLiteral(" done */"), glob = QStringLiteral("add(\"src/**/*\")"), star = QStringLiteral(" * doc");
+    QVERIFY(Syntax::initialState(cpp, {text, close}) != 0);
+    QVERIFY(Syntax::initialState(cpp, {star}) != 0);
+    QCOMPARE(Syntax::initialState(cpp, {text, glob, close}), 0);
+    QCOMPARE(Syntax::initialState(cpp, {text}), 0);
+}
+
+void OperationsTest::syntaxColours()
+{
+    const QString diff = QStringLiteral(
+        "diff --git a/a.cpp b/a.cpp\n--- a/a.cpp\n+++ b/a.cpp\n@@ -1,4 +1,5 @@\n int x;\n-return 1; /* old\n+return 2;\n+\treturn \"s\"; // new\n"
+        " int y;\n-still */\n"
+        "diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-return 1;\n+return 2;\n");
+    DiffView view;
+    view.resize(900, 500);
+    view.show();
+    view.setDiff(diff);
+    view.grab();
+    auto *u = view.findChild<UnifiedDiffView *>();
+    auto formats = [u](int block) { return u->document()->findBlockByNumber(block).layout()->formats(); };
+    QCOMPARE(formats(6).size(), 2); // return, 2
+    QCOMPARE(formats(6).first().start, 1);
+    QCOMPARE(formats(6).first().length, 6);
+    QVERIFY(formats(6).first().format.foreground().color() != formats(6).last().format.foreground().color());
+    QCOMPARE(formats(8).size(), 1); // the comment is only open in the old version
+    QVERIFY(formats(15).isEmpty()); // a text file
+    QCOMPARE(u->document()->blockCount(), int(diff.count(QLatin1Char('\n')))); // line indexes stay
+    shot(&view, QStringLiteral("syntax unified"));
+
+    // The other theme has its own colours.
+    const QColor light = formats(6).first().format.foreground().color();
+    Theme::apply(Theme::Mode::Dark);
+    QTest::qWait(50);
+    view.grab();
+    QVERIFY(formats(6).first().format.foreground().color() != light);
+    shot(&view, QStringLiteral("syntax unified dark"));
+    { // The file names must stay readable: they used to keep the text colour of the theme before.
+        const QTextBlock title = u->document()->findBlockByNumber(0);
+        const QImage image = u->viewport()->grab(QRect(0, u->cursorRect(QTextCursor(title)).top(), 100, u->cursorRect(QTextCursor(title)).height())).toImage();
+        int lightest = 0;
+        for (int y = 3; y < image.height() - 3; ++y)
+            for (int x = 8; x < qMin(60, image.width()); ++x)
+                lightest = qMax(lightest, image.pixelColor(x, y).lightness());
+        QVERIFY2(lightest > 150, qPrintable(QString::number(lightest)));
+    }
+
+    view.setSplit(true);
+    view.grab();
+    shot(&view, QStringLiteral("syntax split dark"));
+    Theme::apply(Theme::Mode::Light);
+    QTest::qWait(50);
+    shot(&view, QStringLiteral("syntax split"));
+    auto *s = view.findChild<SplitDiffView *>();
+    int context = -1;
+    for (int i = 0; i < s->m_rows.size(); ++i)
+        if (s->m_rows[i].l.text == QLatin1String("int y;"))
+            context = i;
+    QVERIFY(context > 0);
+    QVERIFY(s->m_rows[context].l.state != 0); // in the comment on the left only
+    QCOMPARE(int(s->m_rows[context].r.state), 0);
+
+    view.setSplit(false);
+    DiffView::setSyntaxColours(false);
+    view.grab();
+    QVERIFY(formats(6).isEmpty());
+    DiffView::setSyntaxColours(true);
+    view.grab();
+    QCOMPARE(formats(6).size(), 2);
+}
+
+void OperationsTest::syntaxLargeDiffIsFast()
+{
+    QString diff = QStringLiteral("diff --git a/x.cpp b/x.cpp\n--- a/x.cpp\n+++ b/x.cpp\n@@ -1,40000 +1,40000 @@\n");
+    for (int i = 0; i < 20000; ++i)
+        diff += QStringLiteral("-    if (value_%1 == 0) return call(\"text %1\", 42); // old\n+    if (value_%1 != 0) return call(\"text %1\", 43); // new\n").arg(i);
+    DiffView view;
+    view.resize(1200, 800);
+    view.show();
+    for (bool split : {false, true}) {
+        view.setSplit(split);
+        qint64 ms[2];
+        for (bool on : {false, true}) {
+            DiffView::setSyntaxColours(on);
+            view.setMessage(QString());
+            QElapsedTimer t;
+            t.start();
+            view.setDiff(diff);
+            view.grab();
+            ms[on] = t.elapsed();
+        }
+        QElapsedTimer t;
+        t.start();
+        view.openFind();
+        view.m_findEdit->setText(QStringLiteral("value_19999"));
+        view.grab();
+        const qint64 search = t.elapsed();
+        QCOMPARE(view.m_findCount->text(), QStringLiteral("1 of 2"));
+        view.closeFind();
+        qInfo() << (split ? "split" : "unified") << "chars" << diff.size() << "plain ms" << ms[0] << "coloured ms" << ms[1] << "search ms" << search;
+        QVERIFY(ms[1] < 5000);
+        QVERIFY(search < 2000);
+    }
+}
+
+void OperationsTest::findInDiff()
+{
+    QByteArray before, after;
+    for (int i = 0; i < 300; ++i) {
+        before += "line " + QByteArray::number(i) + "\n";
+        after += (i == 5 || i == 290 ? "Needle " : "line ") + QByteArray::number(i) + (i == 290 ? QByteArray(300, ' ') + "needle" : QByteArray()) + "\n";
+    }
+    commitFile(m_repo, QStringLiteral("f.txt"), before, QStringLiteral("Add f"));
+    write(m_repo, QStringLiteral("f.txt"), after);
+    QSettings().setValue(QStringLiteral("diffContext"), 0); // the whole file
+    const auto restore = qScopeGuard([] { QSettings().remove(QStringLiteral("diffContext")); });
+    QVERIFY(waitChanges(1));
+    m_w->m_tabs->setCurrentIndex(0);
+    m_w->m_changesList->setCurrentItem(changeItem(QStringLiteral("f.txt")));
+    DiffView *d = m_w->m_diff;
+    auto *u = d->findChild<UnifiedDiffView *>();
+    auto *s = d->findChild<SplitDiffView *>();
+    QTRY_VERIFY_WITH_TIMEOUT(u->toPlainText().contains(QStringLiteral("Needle 5")), 10000);
+    QVERIFY(waitIdle());
+    m_w->activateWindow();
+    QVERIFY(QTest::qWaitForWindowActive(m_w));
+
+    // Ctrl+F belongs to the diff only while the focus is in it.
+    u->setFocus();
+    QTest::keyClick(u, Qt::Key_F, Qt::ControlModifier);
+    QVERIFY(d->m_findBar->isVisible());
+    QVERIFY(d->m_findEdit->hasFocus());
+    QCOMPARE(m_w->m_tabs->currentIndex(), 0);
+    QTest::keyClicks(d->m_findEdit, QStringLiteral("needle"));
+    QCOMPARE(d->m_findCount->text(), QStringLiteral("1 of 3"));
+    QCOMPARE(u->verticalScrollBar()->value(), 0);
+    QTest::qWait(50);
+    QVERIFY(d->m_findCount->width() >= d->m_findCount->sizeHint().width());
+    // The match is marked exactly where its text is.
+    {
+        const QTextCursor at = u->textCursor();
+        const QRect r = u->cursorRect(at);
+        const QImage image = u->viewport()->grab().toImage();
+        const qreal dpr = image.devicePixelRatio();
+        auto marked = [&](int x) { return image.pixelColor(int(x * dpr), int((r.top() + 1) * dpr)) == QColor(0xff, 0xb7, 0x4d); };
+        const int width = u->fontMetrics().horizontalAdvance(QStringLiteral("Needle"));
+        QVERIFY(marked(r.left() + 2) && marked(r.left() + width - 2));
+        QVERIFY(!marked(r.left() - 2) && !marked(r.left() + width + 2));
+    }
+    shot(m_w, QStringLiteral("find in diff"));
+    QTest::keyClick(d->m_findEdit, Qt::Key_Return);
+    QCOMPARE(d->m_findCount->text(), QStringLiteral("2 of 3"));
+    QVERIFY(u->verticalScrollBar()->value() > 0);
+    QTest::keyClick(d->m_findEdit, Qt::Key_Return);
+    QVERIFY(u->horizontalScrollBar()->value() > 0); // far to the right
+    QVERIFY(!u->textCursor().hasSelection());       // "Discard …" must not act on the match
+    QTest::keyClick(d->m_findEdit, Qt::Key_Return);
+    QCOMPARE(d->m_findCount->text(), QStringLiteral("1 of 3")); // around
+    QTest::keyClick(d->m_findEdit, Qt::Key_Return, Qt::ShiftModifier);
+    QCOMPARE(d->m_findCount->text(), QStringLiteral("3 of 3"));
+    d->m_findCase->setChecked(true);
+    QVERIFY(d->m_findCount->text().endsWith(QStringLiteral("of 1")));
+    d->m_findCase->setChecked(false);
+
+    // The hidden header of the file is not searched.
+    d->m_findEdit->setText(QStringLiteral("index "));
+    QCOMPARE(d->m_findCount->text(), QStringLiteral("No matches"));
+    d->m_findEdit->setText(QStringLiteral("line 7"));
+    QCOMPARE(d->m_findCount->text(), QStringLiteral("1 of 11")); // 7, 70-79: unchanged lines count once
+
+    d->setSplit(true);
+    QCOMPARE(s->search().matches.size(), 11);
+    d->m_findEdit->setText(QStringLiteral("NEEDLE"));
+    d->findStep(true);
+    QVERIFY(s->verticalScrollBar()->value() > 0);
+    d->findStep(true);
+    QVERIFY(s->horizontalScrollBar()->value() > 0);
+    QTest::qWait(50);
+    shot(m_w, QStringLiteral("find in split diff"));
+    DiffView::setWrapLines(true);
+    d->findStep(true);
+    d->findStep(false);
+    const DiffSearch::Match m = s->search().matches[s->search().current];
+    QVERIFY(s->rowTop(m.row) + 1 >= s->verticalScrollBar()->value());
+    QTest::qWait(50);
+    shot(m_w, QStringLiteral("find in wrapped split diff"));
+    DiffView::setWrapLines(false);
+
+    // Esc closes the bar; the highlights go with it.
+    QTest::keyClick(d->m_findEdit, Qt::Key_Escape);
+    QVERIFY(!d->m_findBar->isVisible());
+    QVERIFY(s->search().text.isEmpty());
+    d->setSplit(false);
+    m_w->m_changesList->setFocus();
+    QTest::keyClick(m_w->m_changesList, Qt::Key_F3);
+    QVERIFY(d->m_findBar->isVisible());
+    d->closeFind();
+    m_w->m_changesList->setFocus();
+    QTest::keyClick(m_w->m_changesList, Qt::Key_F, Qt::ControlModifier);
+    QCOMPARE(m_w->m_tabs->currentIndex(), 1); // elsewhere it still finds commits
+}
+
+void OperationsTest::filterByCode()
+{
+    commitFile(m_repo, QStringLiteral("c.txt"), "alpha\n", QStringLiteral("Adds alpha"));
+    commitFile(m_repo, QStringLiteral("c.txt"), "alpha\nbeta\n", QStringLiteral("Mentions alpha only here"));
+    commitFile(m_repo, QStringLiteral("c.txt"), "beta\n", QStringLiteral("Removes it"));
+    m_w->refresh();
+    QTRY_COMPARE_WITH_TIMEOUT(m_w->m_historyList->count(), 4, 10000);
+    QVERIFY(waitIdle());
+    auto listed = [this] {
+        QStringList l;
+        for (int i = 0; i < m_w->m_historyList->count(); ++i)
+            l << m_w->m_historyList->item(i)->text();
+        return l;
+    };
+    expect(QStringLiteral("filter dialog"), [](QWidget *w) {
+        w->findChild<QLineEdit *>(QStringLiteral("filterCode"))->setText(QStringLiteral("ALPHA"));
+        qobject_cast<QDialog *>(w)->accept();
+    });
+    m_w->m_filterButton->click();
+    QVERIFY(waitIdle());
+    QCOMPARE(listed(), (QStringList{QStringLiteral("Removes it"), QStringLiteral("Adds alpha")}));
+    QVERIFY(m_w->m_filterButton->text().contains(QStringLiteral("ALPHA")));
+    QVERIFY(m_w->m_statusLabel->text().isEmpty());
+
+    // Refreshes while a search runs neither restart it nor throw its answer away.
+    MainWindow::LogFilter f;
+    f.code = QStringLiteral("beta");
+    m_w->setLogFilter(f);
+    const QPointer<QProcess> first = m_w->m_logProcess;
+    const quint64 token = m_w->m_historyToken;
+    QVERIFY(first);
+    m_w->refresh();
+    m_w->loadHistory();
+    QCOMPARE(m_w->m_logProcess.data(), first.data());
+    QCOMPARE(m_w->m_historyToken, token);
+    QVERIFY(waitIdle());
+    QCOMPARE(listed(), QStringList{QStringLiteral("Mentions alpha only here")});
+
+    // Another filter ends the search that is running.
+    f.code = QStringLiteral("alpha");
+    m_w->setLogFilter(f);
+    const QPointer<QProcess> old = m_w->m_logProcess;
+    QVERIFY(!m_w->m_statusLabel->text().isEmpty());
+    m_w->setLogFilter({});
+    QVERIFY(m_w->m_statusLabel->text().isEmpty());
+    QVERIFY(m_w->m_logProcess != old);
+    QVERIFY(waitIdle());
+    QVERIFY(!old);
+    QCOMPARE(listed().size(), 4);
+}
+
+// On Windows the git on the PATH may be a launcher: the git behind it must end as well.
+void OperationsTest::cancelEndsGit()
+{
+#ifndef Q_OS_WIN
+    QSKIP("only Git for Windows has a launcher");
+#else
+    const QString launcher = QStringLiteral("C:/Program Files/Git/cmd/git.exe");
+    if (!QFile::exists(launcher))
+        QSKIP("no Git for Windows launcher");
+    QProcess p;
+    p.setWorkingDirectory(m_repo);
+    p.start(launcher, {QStringLiteral("cat-file"), QStringLiteral("--batch")}); // waits for input
+    QVERIFY(p.waitForStarted());
+    const DWORD pid = DWORD(p.processId());
+    auto children = [pid] {
+        int n = 0;
+        const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        PROCESSENTRY32W e{};
+        e.dwSize = sizeof e;
+        for (BOOL more = Process32FirstW(snapshot, &e); more; more = Process32NextW(snapshot, &e))
+            n += e.th32ParentProcessID == pid && _wcsicmp(e.szExeFile, L"git.exe") == 0;
+        CloseHandle(snapshot);
+        return n;
+    };
+    QTRY_COMPARE_WITH_TIMEOUT(children(), 1, 10000);
+    GitRunner::cancel(&p);
+    QTRY_COMPARE_WITH_TIMEOUT(p.state(), QProcess::NotRunning, 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(children(), 0, 2000);
+#endif
+}
+
+void OperationsTest::patchOfChanges()
+{
+    git(m_repo, {QStringLiteral("config"), QStringLiteral("diff.noprefix"), QStringLiteral("true")});
+    commitFile(m_repo, QStringLiteral("crlf.txt"), "a\r\nb\r\n", QStringLiteral("CRLF"));
+    commitFile(m_repo, QStringLiteral("gone.txt"), "gone\n", QStringLiteral("Gone"));
+    commitFile(m_repo, QStringLiteral("other.txt"), "o\n", QStringLiteral("Other"));
+    git(m_repo, {QStringLiteral("push"), QStringLiteral("-q")});
+    git(m_peer, {QStringLiteral("pull"), QStringLiteral("-q")});
+    const QByteArray binary("\0\1\2\xff", 4);
+    const QString unicode = QStringLiteral("thư mục/mới [1].txt");
+    write(m_repo, QStringLiteral("a.txt"), "one\nTWO\nthree\nfour\nfive\n");
+    write(m_repo, QStringLiteral("crlf.txt"), "a\r\nB\r\n");
+    write(m_repo, QStringLiteral("bin.dat"), binary);
+    write(m_repo, unicode, "new\n");
+    write(m_repo, QStringLiteral("other.txt"), "not in the patch\n");
+    QVERIFY(QFile::remove(m_repo + QStringLiteral("/gone.txt")));
+    QVERIFY(waitChanges(6));
+    const QString file = m_tmp.path() + QStringLiteral("/case%1/changes.patch").arg(m_caseNo);
+    const QStringList paths{QStringLiteral("a.txt"), QStringLiteral("crlf.txt"), QStringLiteral("bin.dat"), unicode, QStringLiteral("gone.txt")};
+    const QString status = git(m_repo, {QStringLiteral("status"), QStringLiteral("--porcelain")});
+    m_w->saveChangesPatch(paths, file);
+    QVERIFY(waitIdle());
+    QVERIFY(QFile::exists(file));
+    QCOMPARE(git(m_repo, {QStringLiteral("status"), QStringLiteral("--porcelain")}), status); // the index is untouched
+
+    // Applied in the other clone, through the dialog.
+    m_w->openRepository(m_peer);
+    QVERIFY(waitIdle());
+    expect(QStringLiteral("apply patch"), [this](QWidget *w) {
+        QVERIFY(!w->findChild<QCheckBox *>(QStringLiteral("patchCommits"))->isVisible());
+        shot(w, QStringLiteral("apply patch"));
+        w->findChild<QPushButton *>(QStringLiteral("primary"))->click();
+    });
+    m_w->applyPatch(file);
+    QVERIFY(waitIdle());
+    for (const QString &p : {QStringLiteral("a.txt"), QStringLiteral("crlf.txt"), QStringLiteral("bin.dat"), unicode})
+        QCOMPARE(read(m_peer, p), read(m_repo, p));
+    QVERIFY(!QFile::exists(m_peer + QStringLiteral("/gone.txt")));
+    QCOMPARE(read(m_peer, QStringLiteral("other.txt")), QByteArray("o\n"));
+
+    // A second time it does not fit, and nothing changes.
+    const QString applied = git(m_peer, {QStringLiteral("status"), QStringLiteral("--porcelain")});
+    expect(QStringLiteral("apply patch again"), [](QWidget *w) { qobject_cast<QDialog *>(w)->accept(); });
+    expect(QStringLiteral("does not apply"), clickMessageBox(QMessageBox::Ok));
+    m_w->applyPatch(file);
+    QVERIFY(waitIdle());
+    QCOMPARE(git(m_peer, {QStringLiteral("status"), QStringLiteral("--porcelain")}), applied);
+
+    write(m_peer, QStringLiteral("not.patch"), "hello\n");
+    expect(QStringLiteral("not a patch"), clickMessageBox(QMessageBox::Ok));
+    m_w->applyPatch(m_peer + QStringLiteral("/not.patch"));
+    QVERIFY(waitIdle());
+}
+
+void OperationsTest::patchOfCommits()
+{
+    const QString subject = QStringLiteral("[ui] Sửa tiếng Việt với một tiêu đề dài đến mức phải xuống dòng trong thư");
+    commitFile(m_repo, QStringLiteral("crlf.txt"), "a\r\nb\r\n", QStringLiteral("CRLF"));
+    git(m_repo, {QStringLiteral("push"), QStringLiteral("-q")});
+    git(m_peer, {QStringLiteral("pull"), QStringLiteral("-q")});
+    commitFile(m_repo, QStringLiteral("crlf.txt"), "a\r\nB\r\n", subject);
+    commitFile(m_repo, QStringLiteral("a.txt"), "one\nTWO\nthree\nfour\nfive\n", QStringLiteral("Second"));
+    m_w->refresh();
+    QTRY_COMPARE_WITH_TIMEOUT(m_w->m_historyList->count(), 4, 10000);
+    const QString file = m_tmp.path() + QStringLiteral("/case%1/commits.patch").arg(m_caseNo);
+    m_w->saveCommitsPatch({m_w->m_commits[1].sha, m_w->m_commits[0].sha}, file);
+    QVERIFY(waitIdle());
+    QFile f(file);
+    QVERIFY(f.open(QIODevice::ReadOnly));
+    const PatchInfo info = PatchInfo::parse(f.readAll());
+    QCOMPARE(info.subjects, (QStringList{subject, QStringLiteral("Second")})); // oldest first
+    QCOMPARE(info.files, 2);
+    QVERIFY(!info.diff.contains(QStringLiteral("\n-- ")));
+
+    // One commit that is not the last one: that commit only.
+    const QString single = m_tmp.path() + QStringLiteral("/case%1/single.patch").arg(m_caseNo);
+    m_w->saveCommitsPatch({m_w->m_commits[1].sha}, single);
+    QVERIFY(waitIdle());
+    QFile sf(single);
+    QVERIFY(sf.open(QIODevice::ReadOnly));
+    QCOMPARE(PatchInfo::parse(sf.readAll()).subjects, QStringList{subject});
+
+    m_w->openRepository(m_peer);
+    QVERIFY(waitIdle());
+    const QString head = git(m_peer, {QStringLiteral("rev-parse"), QStringLiteral("HEAD")});
+    auto accept = [this](QWidget *w) {
+        QVERIFY(w->findChild<QCheckBox *>(QStringLiteral("patchCommits"))->isChecked());
+        shot(w, QStringLiteral("apply commits"));
+        qobject_cast<QDialog *>(w)->accept();
+    };
+    // The second commit does not fit: the first one is taken back, other work stays.
+    write(m_peer, QStringLiteral("a.txt"), "my own work\n");
+    expect(QStringLiteral("apply commits"), accept);
+    expect(QStringLiteral("does not apply"), clickMessageBox(QMessageBox::Ok));
+    m_w->applyPatch(file);
+    QVERIFY(waitIdle());
+    QCOMPARE(git(m_peer, {QStringLiteral("rev-parse"), QStringLiteral("HEAD")}), head);
+    QCOMPARE(read(m_peer, QStringLiteral("a.txt")), QByteArray("my own work\n"));
+    QVERIFY(!QDir(m_peer + QStringLiteral("/.git/rebase-apply")).exists());
+    QCOMPARE(int(m_w->m_operation), int(MainWindow::Operation::None));
+
+    git(m_peer, {QStringLiteral("checkout"), QStringLiteral("-q"), QStringLiteral("--"), QStringLiteral("a.txt")});
+    expect(QStringLiteral("apply commits"), accept);
+    m_w->applyPatch(file);
+    QVERIFY(waitIdle());
+    QCOMPARE(git(m_peer, {QStringLiteral("log"), QStringLiteral("-2"), QStringLiteral("--format=%s")}), QStringLiteral("Second\n") + subject);
+    QCOMPARE(read(m_peer, QStringLiteral("crlf.txt")), QByteArray("a\r\nB\r\n"));
+    QCOMPARE(git(m_peer, {QStringLiteral("status"), QStringLiteral("--porcelain")}), QString());
+}
+
+void OperationsTest::patchParsing()
+{
+    // Written by plain `diff -u`: no git header, time stamps.
+    PatchInfo p = PatchInfo::parse("--- a/x.txt\t2020-01-01\n+++ b/x.txt\t2020-01-02\n@@ -1,2 +1 @@\n one\n--- two\n");
+    QCOMPARE(p.files, 1);
+    QVERIFY(p.subjects.isEmpty());
+    QVERIFY(p.diff.contains(QStringLiteral("+++ b/x.txt\n")));
+    QVERIFY(p.diff.endsWith(QStringLiteral("--- two\n"))); // a removed line that looks like a header
+    QCOMPARE(PatchInfo::parse("just text\n").files, 0);
+    QCOMPARE(PatchInfo::parse(QByteArray()).files, 0);
+    QCOMPARE(PatchInfo::decodeHeader(QStringLiteral("a =?UTF-8?q?b=20=E1=BA=BF?= =?utf-8?B?Yw==?= d")), QStringLiteral("a b ếc d"));
+    QCOMPARE(PatchInfo::fileName(QStringLiteral("Fix: a/b \"c\"…")), QStringLiteral("Fix-a-b-c.patch"));
+    QCOMPARE(PatchInfo::fileName(QStringLiteral("///")), QStringLiteral("changes.patch"));
 }
 
 void OperationsTest::noClippedTextInDialogs()

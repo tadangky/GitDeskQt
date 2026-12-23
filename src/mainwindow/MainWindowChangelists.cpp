@@ -125,6 +125,7 @@ void MainWindow::changelistMenu(const QString &list, const QPoint &globalPos)
             m_summary->setText(list); // like an IDE: the changelist name as the commit summary
         m_summary->setFocus();
     })->setEnabled(!paths.isEmpty());
+    menu.addAction(tr("Save as patch…"), this, [this, paths] { saveChangesPatch(paths); })->setEnabled(!paths.isEmpty());
     menu.addSeparator();
     menu.addAction(tr("New changelist…"), this, [this] { newChangelist({}); });
     menu.addAction(tr("Rename…"), this, [this, list] {

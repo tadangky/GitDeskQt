@@ -32,6 +32,7 @@
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QProgressBar>
+#include <QProcess>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSettings>
@@ -84,6 +85,7 @@ MainWindow *MainWindow::openWindow(const QString &repo)
 MainWindow::~MainWindow()
 {
     allWindows().removeAll(this);
+    GitRunner::cancel(m_logProcess); // a search through all changes would go on without the window
 }
 
 MainWindow::MainWindow(const QString &initialRepo, bool restoreLast, QWidget *parent)
@@ -160,6 +162,7 @@ void MainWindow::setupActions()
               {QStringLiteral("submodule"), QStringLiteral("update"), QStringLiteral("--init"), QStringLiteral("--recursive")});
     });
     m_actSubmodules->setToolTip(tr("Check out the commit each submodule should be at (git submodule update --init --recursive)"));
+    m_actApplyPatch = make(tr("Apply patch…"), {}, [this] { choosePatch(); });
     m_actSquashMerge = make(tr("Squash and merge…"), {}, [this] { mergeBranch(true); });
     m_actRenameBranch = make(tr("Rename branch…"), {}, [this] { renameBranch(); });
     m_actNewBranch = make(tr("New branch…"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_N), [this] { newBranch(); });
@@ -268,6 +271,10 @@ void MainWindow::setupMenus()
         m_historySearch->setFocus();
         m_historySearch->selectAll();
     });
+    view->addAction(tr("Find in diff"), QKeySequence(Qt::Key_F3), this, [this] {
+        if (!m_repo.isEmpty())
+            m_diff->find();
+    });
     view->addSeparator();
     auto *theme = view->addMenu(tr("Theme"));
     theme->addAction(m_actThemeSystem);
@@ -320,6 +327,7 @@ void MainWindow::setupMenus()
     repo->addAction(m_actStash);
     repo->addAction(m_actStashPop);
     repo->addAction(m_actStashes);
+    repo->addAction(m_actApplyPatch);
     repo->addSeparator();
     repo->addAction(m_actFileManager);
     repo->addAction(m_actTerminal);
@@ -1033,7 +1041,7 @@ void MainWindow::updateEnabled()
 {
     const bool has = !m_repo.isEmpty();
     for (QAction *a : {m_actUndoCommit, m_actCherryPick, m_actRebase, m_actForcePush, m_actPushTags, m_actRemoveRepo, m_actRepoConfig, m_actOpenRemote, m_actPublishHosted, m_actCreatePR, m_actRefresh, m_actFetch, m_actPull, m_actPush, m_actAddRemote, m_actStash,
-                       m_actStashPop, m_actFileManager, m_actTerminal, m_actEditor, m_actStashes, m_actRenameBranch, m_actSquashMerge, m_actSubmodules, m_actNewBranch, m_actDeleteBranch, m_actMerge,
+                       m_actStashPop, m_actFileManager, m_actTerminal, m_actEditor, m_actStashes, m_actRenameBranch, m_actSquashMerge, m_actSubmodules, m_actApplyPatch, m_actNewBranch, m_actDeleteBranch, m_actMerge,
                        m_actCheckoutRemote})
         a->setEnabled(has);
     m_branchButton->setEnabled(has);

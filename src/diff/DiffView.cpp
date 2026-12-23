@@ -9,7 +9,9 @@
 #include <QContextMenuEvent>
 #include <QEvent>
 #include <QHBoxLayout>
+#include <QKeyEvent>
 #include <QLabel>
+#include <QLineEdit>
 #include <QLocale>
 #include <QMouseEvent>
 #include <QMenu>
@@ -55,7 +57,8 @@ bool isMetaLine(const QString &t)
 // Lines of git's per-file header that say nothing a reader needs (the file list already shows the
 // path and status): they are hidden, and the "diff --git" line becomes a plain file title. The line
 // count never changes, so line indexes (used for partial commits) stay those of the original diff.
-QVector<DiffLineRole> displayRoles(QStringList &lines)
+// The indexes of the title lines go to `titles`.
+QVector<DiffLineRole> displayRoles(QStringList &lines, QVector<int> *titles)
 {
     QVector<DiffLineRole> roles(lines.size(), DiffLineRole::Normal);
     int files = 0;
@@ -110,11 +113,63 @@ QVector<DiffLineRole> displayRoles(QStringList &lines)
             }
         }
         lines[i] = title;
+        titles->append(int(i));
         // One file: the title would only repeat what the file list shows.
         roles[i] = files > 1 ? DiffLineRole::FileTitle : DiffLineRole::Hidden;
         i = j - 1;
     }
     return roles;
+}
+
+// Follows each file of the diff through its hunks. The old and the new version are two texts, so each
+// has its own state; the views colour a line from it when they paint it.
+QVector<LineSyntax> syntaxOf(const QStringList &lines, const QVector<int> &titles)
+{
+    QVector<LineSyntax> out(lines.size());
+    int language = -1, oldState = 0, newState = 0;
+    bool inHunk = false;
+    qsizetype title = 0;
+    for (qsizetype i = 0; i < lines.size(); ++i) {
+        const QString &t = lines[i];
+        if (title < titles.size() && titles[title] == i) {
+            ++title;
+            language = Syntax::languageFor(t);
+            inHunk = false;
+            continue;
+        }
+        if (language < 0)
+            continue;
+        const QChar c = t.isEmpty() ? QLatin1Char(' ') : t.front();
+        if (c == QLatin1Char('@') && t.startsWith(QLatin1String("@@"))) {
+            inHunk = hunkRe().match(t).hasMatch();
+            const qsizetype next = title < titles.size() ? titles[title] : lines.size();
+            QVector<QStringView> before, after;
+            for (qsizetype k = i + 1; inHunk && k < next && !lines[k].startsWith(QLatin1String("@@")) && k - i <= 2000; ++k) {
+                const QStringView text = QStringView(lines[k]).mid(1);
+                if (!lines[k].startsWith(QLatin1Char('+')))
+                    before << text;
+                if (!lines[k].startsWith(QLatin1Char('-')))
+                    after << text;
+            }
+            oldState = Syntax::initialState(language, before);
+            newState = Syntax::initialState(language, after);
+            continue;
+        }
+        if (!inHunk || c == QLatin1Char('\\'))
+            continue;
+        out[i] = {qint16(language), qint8(oldState), qint8(newState)};
+        const QStringView text = QStringView(t).mid(1);
+        if (c == QLatin1Char('-')) {
+            oldState = Syntax::scan(language, text, oldState, nullptr);
+        } else if (c == QLatin1Char('+')) {
+            newState = Syntax::scan(language, text, newState, nullptr);
+        } else {
+            const bool same = oldState == newState;
+            newState = Syntax::scan(language, text, newState, nullptr);
+            oldState = same ? newState : Syntax::scan(language, text, oldState, nullptr);
+        }
+    }
+    return out;
 }
 
 // File bar between the files of a multi-file diff: a raised band with rules above and below.
@@ -208,6 +263,50 @@ QFont diffFont()
     return monoFont();
 }
 
+// ───────────────────────────── search ─────────────────────────────
+
+QVector<int> DiffSearch::in(QStringView line, int from) const
+{
+    QVector<int> found;
+    if (text.isEmpty())
+        return found;
+    for (qsizetype i = line.indexOf(text, from, cs); i >= 0; i = line.indexOf(text, i + text.size(), cs))
+        found << int(i);
+    return found;
+}
+
+void DiffSearch::collect(QStringView line, int from, int row, int side)
+{
+    if (matches.size() >= kMaxMatches)
+        return;
+    for (int start : in(line, from))
+        if (matches.size() < kMaxMatches)
+            matches.append({row, side, start});
+}
+
+bool DiffSearch::step(bool forward, int topRow)
+{
+    const int n = int(matches.size());
+    if (n == 0)
+        return false;
+    if (current >= 0) {
+        current = (current + (forward ? 1 : n - 1)) % n;
+        return true;
+    }
+    const auto it = std::lower_bound(matches.cbegin(), matches.cend(), topRow, [](const Match &m, int row) { return m.row < row; });
+    const int at = int(it - matches.cbegin());
+    current = forward ? at % n : (at + n - 1) % n;
+    return true;
+}
+
+bool DiffSearch::isCurrent(int row, int side, int start) const
+{
+    if (current < 0 || current >= matches.size())
+        return false;
+    const Match &m = matches[current];
+    return m.row == row && m.side == side && m.start == start;
+}
+
 // ───────────────────────────── colours ─────────────────────────────
 
 void DiffColors::update(const QPalette &pal)
@@ -224,6 +323,13 @@ void DiffColors::update(const QPalette &pal)
         gutterAdded = QColor(46, 160, 67, 80);
         gutterRemoved = QColor(248, 81, 73, 80);
         filler = QColor(255, 255, 255, 9);
+        match = QColor(0x9e, 0x6a, 0x03, 130);
+        currentMatch = QColor(0x9e, 0x6a, 0x03);
+        syntax[int(Syntax::Kind::Keyword)] = QColor(0xff, 0x7b, 0x72);
+        syntax[int(Syntax::Kind::String)] = QColor(0xa5, 0xd6, 0xff);
+        syntax[int(Syntax::Kind::Comment)] = QColor(0x9a, 0xa4, 0xaf);
+        syntax[int(Syntax::Kind::Number)] = QColor(0x79, 0xc0, 0xff);
+        syntax[int(Syntax::Kind::Meta)] = QColor(0x7e, 0xe7, 0x87);
     } else {
         added = QColor(0xe6, 0xff, 0xec);
         removed = QColor(0xff, 0xeb, 0xe9);
@@ -234,6 +340,13 @@ void DiffColors::update(const QPalette &pal)
         gutterAdded = QColor(0xcc, 0xff, 0xd8);
         gutterRemoved = QColor(0xff, 0xd7, 0xd5);
         filler = QColor(0, 0, 0, 10);
+        match = QColor(0xff, 0xe9, 0x8f);
+        currentMatch = QColor(0xff, 0xb7, 0x4d);
+        syntax[int(Syntax::Kind::Keyword)] = QColor(0xb3, 0x1d, 0x28);
+        syntax[int(Syntax::Kind::String)] = QColor(0x0a, 0x30, 0x69);
+        syntax[int(Syntax::Kind::Comment)] = QColor(0x59, 0x63, 0x6e);
+        syntax[int(Syntax::Kind::Number)] = QColor(0x05, 0x50, 0xae);
+        syntax[int(Syntax::Kind::Meta)] = QColor(0x82, 0x50, 0xdf);
     }
     if (c.accent.isValid()) { // hunk headers tinted with the theme's primary colour
         hunk = c.accent;
@@ -276,17 +389,23 @@ void UnifiedDiffView::clearDiff()
 {
     m_oldNo.clear();
     m_newNo.clear();
+    m_syntax.clear();
+    m_coloured.clear();
+    m_search.matches.clear();
+    m_search.current = -1;
     m_digits = 0;
     setPlainText(QString());
     layoutChildren();
 }
 
-void UnifiedDiffView::setDiff(const QStringList &lines, const QVector<DiffLineRole> &roles, bool keepScroll)
+void UnifiedDiffView::setDiff(const QStringList &lines, const QVector<DiffLineRole> &roles, const QVector<LineSyntax> &syntax, bool keepScroll)
 {
     const int h = horizontalScrollBar()->value();
     const int v = verticalScrollBar()->value();
     setPlainText(lines.join(QLatin1Char('\n')));
     classifyLines(roles);
+    m_syntax = syntax;
+    m_coloured = QBitArray(syntax.size());
     layoutChildren();
     if (keepScroll) {
         horizontalScrollBar()->setValue(h);
@@ -331,7 +450,7 @@ void UnifiedDiffView::classifyLines(const QVector<DiffLineRole> &roles)
             cur.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
             QTextCharFormat bar;
             bar.setFont(fileBarFont(font()));
-            bar.setForeground(palette().color(QPalette::Text));
+            // No colour of its own: the text follows the theme when it changes.
             cur.mergeCharFormat(bar);
             if (i > 0) {
                 // Gap above every file but the first: a soft line break inside the same block, so the
@@ -373,6 +492,95 @@ void UnifiedDiffView::classifyLines(const QVector<DiffLineRole> &roles)
         document()->markContentsDirty(0, document()->characterCount());
 }
 
+int UnifiedDiffView::textStart(int block) const
+{
+    return m_oldNo.value(block) || m_newNo.value(block) ? 1 : 0;
+}
+
+void UnifiedDiffView::setSearch(const QString &text, Qt::CaseSensitivity cs)
+{
+    m_search = {text, cs, {}, -1};
+    if (!text.isEmpty()) {
+        int i = 0;
+        for (QTextBlock b = document()->begin(); b.isValid(); b = b.next(), ++i)
+            if (b.isVisible() && b.userState() != LtFile)
+                m_search.collect(b.text(), textStart(i), i, 0);
+    }
+    viewport()->update();
+}
+
+void UnifiedDiffView::stepSearch(bool forward)
+{
+    if (!m_search.step(forward, firstVisibleBlock().blockNumber()))
+        return;
+    const DiffSearch::Match &m = m_search.matches[m_search.current];
+    // The cursor only marks the place: a selection would change what "Discard …" in the menu means.
+    QTextCursor cur(document()->findBlockByNumber(m.row));
+    cur.setPosition(cur.position() + m.start + int(m_search.text.size()));
+    setTextCursor(cur);
+    if (!viewport()->rect().contains(cursorRect(cur)))
+        centerCursor();
+    ensureCursorVisible();
+    cur.setPosition(cur.block().position() + m.start);
+    setTextCursor(cur); // the start of the match, too
+    viewport()->update();
+}
+
+// Text colours are set on a line when it first comes into view: a large diff costs no more than a small one.
+void UnifiedDiffView::colourVisibleLines()
+{
+    if (m_syntax.isEmpty())
+        return;
+    const QSignalBlocker quiet(document()->documentLayout()); // colours do not move anything
+    const QPointF off = contentOffset();
+    for (QTextBlock b = firstVisibleBlock(); b.isValid(); b = b.next()) {
+        if (!b.isVisible())
+            continue;
+        if (blockBoundingGeometry(b).translated(off).top() > viewport()->height())
+            break;
+        const int i = b.blockNumber();
+        if (i >= m_syntax.size() || m_coloured.testBit(i))
+            continue;
+        m_coloured.setBit(i);
+        const LineSyntax &s = m_syntax[i];
+        if (s.language < 0)
+            continue;
+        QVector<Syntax::Span> spans;
+        const QString text = b.text();
+        Syntax::scan(s.language, QStringView(text).mid(1), m_newNo[i] ? s.newState : s.oldState, &spans);
+        if (spans.isEmpty())
+            continue;
+        QList<QTextLayout::FormatRange> formats;
+        for (const Syntax::Span &span : std::as_const(spans)) {
+            QTextLayout::FormatRange r;
+            r.start = span.start + 1; // after the +, - or space
+            r.length = span.length;
+            r.format.setForeground(m_c.syntax[int(span.kind)]);
+            formats << r;
+        }
+        b.layout()->setFormats(formats);
+        document()->markContentsDirty(b.position(), b.length());
+    }
+}
+
+void UnifiedDiffView::paintMatches(QPainter &p, const QTextBlock &b, const QPointF &topLeft) const
+{
+    const QTextLayout *layout = b.layout();
+    const int i = b.blockNumber();
+    for (int start : m_search.in(b.text(), textStart(i))) {
+        const int end = start + int(m_search.text.size());
+        for (int k = 0; k < layout->lineCount(); ++k) {
+            const QTextLine line = layout->lineAt(k);
+            const int from = qMax(start, line.textStart()), to = qMin(end, line.textStart() + line.textLength());
+            if (from >= to)
+                continue;
+            const qreal x1 = line.cursorToX(from), x2 = line.cursorToX(to); // include the margin, line.x()
+            p.fillRect(QRectF(topLeft.x() + x1, topLeft.y() + line.y(), x2 - x1, line.height()),
+                       m_search.isCurrent(i, 0, start) ? m_c.currentMatch : m_c.match);
+        }
+    }
+}
+
 int UnifiedDiffView::gutterWidth() const
 {
     if (m_digits == 0)
@@ -399,8 +607,10 @@ void UnifiedDiffView::resizeEvent(QResizeEvent *e)
 void UnifiedDiffView::changeEvent(QEvent *e)
 {
     if (e->type() == QEvent::PaletteChange || e->type() == QEvent::ApplicationPaletteChange
-        || e->type() == QEvent::StyleChange)
+        || e->type() == QEvent::StyleChange) {
         m_c.update(palette());
+        m_coloured.fill(false);
+    }
     QPlainTextEdit::changeEvent(e);
 }
 
@@ -485,6 +695,7 @@ void UnifiedDiffView::paintGutter(QPaintEvent *e)
 
 void UnifiedDiffView::paintEvent(QPaintEvent *e)
 {
+    colourVisibleLines();
     if (m_digits > 0 || document()->blockCount() > 1) {
         QPainter p(viewport());
         const QPointF off = contentOffset();
@@ -497,9 +708,8 @@ void UnifiedDiffView::paintEvent(QPaintEvent *e)
             if (r.top() > bottom)
                 break;
             const QColor *bg = nullptr;
-            if (excluded && excluded->contains(b.blockNumber()) && (b.userState() == LtAdded || b.userState() == LtRemoved))
-                continue; // left out of the commit: shown like unchanged text
-            switch (b.userState()) {
+            const bool out = excluded && excluded->contains(b.blockNumber()) && (b.userState() == LtAdded || b.userState() == LtRemoved);
+            switch (out ? int(LtContext) : b.userState()) { // left out of the commit: shown like unchanged text
             case LtAdded: bg = &m_c.added; break;
             case LtRemoved: bg = &m_c.removed; break;
             case LtHunk: bg = &m_c.hunk; break;
@@ -516,6 +726,8 @@ void UnifiedDiffView::paintEvent(QPaintEvent *e)
             }
             if (bg)
                 p.fillRect(QRectF(0, r.top(), width, r.height()), *bg);
+            if (!m_search.text.isEmpty())
+                paintMatches(p, b, r.topLeft());
         }
     }
     QPlainTextEdit::paintEvent(e);
@@ -537,6 +749,8 @@ void SplitDiffView::clearDiff()
 {
     m_rows.clear();
     m_rows.squeeze();
+    m_search.matches.clear();
+    m_search.current = -1;
     m_digits = 0;
     m_maxChars = 0;
     m_layoutWidth = -1;
@@ -545,11 +759,11 @@ void SplitDiffView::clearDiff()
     viewport()->update();
 }
 
-void SplitDiffView::setDiff(const QStringList &lines, const QVector<DiffLineRole> &roles, bool keepScroll)
+void SplitDiffView::setDiff(const QStringList &lines, const QVector<DiffLineRole> &roles, const QVector<LineSyntax> &syntax, bool keepScroll)
 {
     const int h = horizontalScrollBar()->value();
     const int v = verticalScrollBar()->value();
-    build(lines, roles);
+    build(lines, roles, syntax);
     m_layoutWidth = -1;
     m_selSide = m_selAnchor = m_selEnd = -1;
     updateScrollBars();
@@ -558,7 +772,52 @@ void SplitDiffView::setDiff(const QStringList &lines, const QVector<DiffLineRole
     viewport()->update();
 }
 
-void SplitDiffView::build(const QStringList &lines, const QVector<DiffLineRole> &roles)
+void SplitDiffView::setSearch(const QString &text, Qt::CaseSensitivity cs)
+{
+    m_search = {text, cs, {}, -1};
+    for (int i = 0; i < m_rows.size() && !text.isEmpty(); ++i) {
+        const Row &row = m_rows[i];
+        if (row.span) {
+            if (row.l.type != File)
+                m_search.collect(row.l.text, 0, i, 0);
+            continue;
+        }
+        if (row.l.type != Context) // unchanged lines count once
+            m_search.collect(row.l.text, 0, i, 0);
+        m_search.collect(row.r.text, 0, i, 1);
+    }
+    viewport()->update();
+}
+
+void SplitDiffView::stepSearch(bool forward)
+{
+    if (!m_search.step(forward, rowOfLine(verticalScrollBar()->value())))
+        return;
+    const DiffSearch::Match &m = m_search.matches[m_search.current];
+    const Row &row = m_rows[m.row];
+    const QString &text = m.side == 0 ? row.l.text : row.r.text;
+    const int width = textWidth(row.span);
+    int line = rowTop(m.row);
+    if (m_wrap) {
+        const QVector<int> starts = wrapStarts(text, width);
+        line += int(std::upper_bound(starts.cbegin(), starts.cend(), m.start) - starts.cbegin()) - 1;
+    }
+    const int visible = qMax(1, viewport()->height() / rowHeight());
+    QScrollBar *v = verticalScrollBar();
+    if (line < v->value() || line >= v->value() + visible)
+        v->setValue(line - visible / 2);
+    if (!m_wrap) {
+        const QFontMetrics fm = fontMetrics();
+        const int x1 = fm.horizontalAdvance(text.left(m.start));
+        const int x2 = x1 + fm.horizontalAdvance(text.mid(m.start, m_search.text.size()));
+        QScrollBar *h = horizontalScrollBar();
+        if (x1 < h->value() || x2 > h->value() + width)
+            h->setValue(x2 <= width ? 0 : x1 - width / 3);
+    }
+    viewport()->update();
+}
+
+void SplitDiffView::build(const QStringList &lines, const QVector<DiffLineRole> &roles, const QVector<LineSyntax> &syntax)
 {
     m_rows.clear();
     m_maxChars = 0;
@@ -649,6 +908,8 @@ void SplitDiffView::build(const QStringList &lines, const QVector<DiffLineRole> 
             s.no = oldNo++;
             s.type = Removed;
             s.src = lineNo;
+            s.language = syntax.value(lineNo).language;
+            s.state = syntax.value(lineNo).oldState;
             noteWidth(s.text);
             dels.append(s);
         } else if (inHunk && t.startsWith(QLatin1Char('+'))) {
@@ -657,6 +918,8 @@ void SplitDiffView::build(const QStringList &lines, const QVector<DiffLineRole> 
             s.no = newNo++;
             s.type = Added;
             s.src = lineNo;
+            s.language = syntax.value(lineNo).language;
+            s.state = syntax.value(lineNo).newState;
             noteWidth(s.text);
             adds.append(s);
         } else if (inHunk && t.startsWith(QLatin1Char('\\'))) {
@@ -668,8 +931,11 @@ void SplitDiffView::build(const QStringList &lines, const QVector<DiffLineRole> 
             row.l.text = expandTabs(t.mid(1));
             row.l.no = oldNo++;
             row.l.type = Context;
+            row.l.language = syntax.value(lineNo).language;
+            row.l.state = syntax.value(lineNo).oldState;
             row.r = row.l;
             row.r.no = newNo++;
+            row.r.state = syntax.value(lineNo).newState;
             noteWidth(row.l.text);
             m_rows.append(row);
         } else {
@@ -822,7 +1088,51 @@ int SplitDiffView::sideAt(int x) const
     return x < viewport()->width() / 2 ? 0 : 1;
 }
 
-void SplitDiffView::paintSide(QPainter &p, const Side &s, int x, int w, int y, int rowH, bool selected) const
+// Draws text[from, to) as one line, with the search matches behind it. The pen is the plain text colour.
+void SplitDiffView::paintText(QPainter &p, const QString &text, int from, int to, int x, int lineTop,
+                              const QVector<Syntax::Span> &spans, int row, int side) const
+{
+    const QFontMetrics fm = fontMetrics();
+    const int rh = rowHeight();
+    if (!m_search.text.isEmpty()) {
+        for (int start : m_search.in(QStringView(text).left(to + m_search.text.size()))) {
+            const int a = qMax(from, start), b = qMin(to, start + int(m_search.text.size()));
+            if (a >= b)
+                continue;
+            const int hx = x + fm.horizontalAdvance(text.mid(from, a - from));
+            p.fillRect(QRect(hx, lineTop + 1, fm.horizontalAdvance(text.mid(a, b - a)), rh - 2),
+                       m_search.isCurrent(row, side, start) ? m_c.currentMatch : m_c.match);
+        }
+    }
+    const int baseline = lineTop + (rh - fm.height()) / 2 + fm.ascent();
+    QList<QTextLayout::FormatRange> formats;
+    for (const Syntax::Span &s : spans) {
+        const int a = qMax(from, s.start), b = qMin(to, s.start + s.length);
+        if (a >= b)
+            continue;
+        QTextLayout::FormatRange r;
+        r.start = a - from;
+        r.length = b - a;
+        r.format.setForeground(m_c.syntax[int(s.kind)]);
+        formats << r;
+    }
+    if (formats.isEmpty()) {
+        p.drawText(QPoint(x, baseline), text.mid(from, to - from));
+        return;
+    }
+    QTextLayout layout(text.mid(from, to - from), font(), viewport());
+    QTextOption option;
+    option.setWrapMode(QTextOption::NoWrap);
+    layout.setTextOption(option);
+    layout.setFormats(formats);
+    layout.beginLayout();
+    QTextLine line = layout.createLine();
+    line.setLineWidth(1e6);
+    layout.endLayout();
+    layout.draw(&p, QPointF(x, baseline - line.ascent()));
+}
+
+void SplitDiffView::paintSide(QPainter &p, const Side &s, int x, int w, int y, int rowH, bool selected, int row, int side) const
 {
     const int rh = rowHeight(); // one text line; the row is taller when it is wrapped
     const int nw = numberWidth();
@@ -855,7 +1165,6 @@ void SplitDiffView::paintSide(QPainter &p, const Side &s, int x, int w, int y, i
         p.fillRect(textRect, m_c.selection);
 
     const QFontMetrics fm = fontMetrics();
-    const int baseline = y + (rh - fm.height()) / 2 + fm.ascent();
     if (s.no) {
         p.setPen(m_c.number);
         p.drawText(QRect(x, y, nw - 8, rh), Qt::AlignRight | Qt::AlignVCenter, QString::number(s.no));
@@ -868,6 +1177,9 @@ void SplitDiffView::paintSide(QPainter &p, const Side &s, int x, int w, int y, i
     p.save();
     p.setClipRect(textRect.adjusted(1, 0, 0, 0));
     const int x0 = x + nw + 8 - horizontalScrollBar()->value();
+    QVector<Syntax::Span> spans;
+    if (s.language >= 0)
+        Syntax::scan(s.language, s.text, s.state, &spans);
     if (m_wrap) {
         const QVector<int> starts = wrapStarts(s.text, textWidth(false));
         p.setPen(m_c.text);
@@ -880,7 +1192,7 @@ void SplitDiffView::paintSide(QPainter &p, const Side &s, int x, int w, int y, i
                 const int hw = fm.horizontalAdvance(s.text.mid(hlFrom, hlTo - hlFrom));
                 p.fillRect(QRect(hx, y + k * rh + 1, hw, rh - 2), s.type == Added ? m_c.addedStrong : m_c.removedStrong);
             }
-            p.drawText(QPoint(x0, baseline + k * rh), s.text.mid(from, to - from));
+            paintText(p, s.text, from, to, x0, y + k * rh, spans, row, side);
         }
         p.restore();
         return;
@@ -894,7 +1206,7 @@ void SplitDiffView::paintSide(QPainter &p, const Side &s, int x, int w, int y, i
     const int cw = qMax(1, fm.horizontalAdvance(QLatin1Char('M')));
     const int maxChars = (horizontalScrollBar()->value() + w) / cw * 2 + 64;
     p.setPen(m_c.text);
-    p.drawText(QPoint(x0, baseline), s.text.size() > maxChars ? s.text.left(maxChars) : s.text);
+    paintText(p, s.text, 0, qMin(maxChars, int(s.text.size())), x0, y, spans, row, side);
     p.restore();
 }
 
@@ -912,7 +1224,6 @@ void SplitDiffView::paintEvent(QPaintEvent *e)
     const int topLine = verticalScrollBar()->value();
     const int first = rowOfLine(topLine);
     const int selLo = qMin(m_selAnchor, m_selEnd), selHi = qMax(m_selAnchor, m_selEnd);
-    const QFontMetrics fm = fontMetrics();
 
     for (int i = first; i < m_rows.size(); ++i) {
         const int y = (rowTop(i) - topLine) * rh; // negative when the first row is partly scrolled away
@@ -952,14 +1263,13 @@ void SplitDiffView::paintEvent(QPaintEvent *e)
                 const int x0 = (nw ? nw + 8 : 10) - horizontalScrollBar()->value();
                 const QVector<int> starts = m_wrap ? wrapStarts(row.l.text, textWidth(true)) : QVector<int>{0};
                 for (int k = 0; k < starts.size(); ++k)
-                    p.drawText(QPoint(x0, y + k * rh + (rh - fm.height()) / 2 + fm.ascent()),
-                               row.l.text.mid(starts[k], k + 1 < starts.size() ? starts[k + 1] - starts[k] : -1));
+                    paintText(p, row.l.text, starts[k], k + 1 < starts.size() ? starts[k + 1] : int(row.l.text.size()), x0, y + k * rh, {}, i, 0);
                 p.restore();
             }
             continue;
         }
-        paintSide(p, row.l, 0, half, y, rowH, sel && m_selSide == 0);
-        paintSide(p, row.r, half, w - half, y, rowH, sel && m_selSide == 1);
+        paintSide(p, row.l, 0, half, y, rowH, sel && m_selSide == 0, i, 0);
+        paintSide(p, row.r, half, w - half, y, rowH, sel && m_selSide == 1, i, 1);
         p.fillRect(QRect(half, y, 1, rowH), m_c.border);
     }
 }
@@ -1162,10 +1472,19 @@ DiffView::DiffView(QWidget *parent)
     h->addWidget(m_stats);
     h->addStretch(1);
 
+    m_findBtn = new QToolButton;
+    m_findBtn->setObjectName(QStringLiteral("flatTool"));
+    m_findBtn->setText(tr("Find"));
+    m_findBtn->setToolTip(tr("Find text in this diff (F3, or Ctrl+F in the diff)"));
+    m_findBtn->setCursor(Qt::PointingHandCursor);
+    m_findBtn->setFocusPolicy(Qt::NoFocus);
+    connect(m_findBtn, &QToolButton::clicked, this, [this] { m_findBar->isHidden() ? openFind() : closeFind(); });
+    h->addWidget(m_findBtn);
+
     m_optionsBtn = new QToolButton;
     m_optionsBtn->setObjectName(QStringLiteral("flatTool"));
     m_optionsBtn->setText(tr("Options"));
-    m_optionsBtn->setToolTip(tr("Whitespace, line wrapping and context lines"));
+    m_optionsBtn->setToolTip(tr("Whitespace, line wrapping, syntax colors and context lines"));
     m_optionsBtn->setCursor(Qt::PointingHandCursor);
     m_optionsBtn->setFocusPolicy(Qt::NoFocus);
     m_optionsBtn->setPopupMode(QToolButton::InstantPopup);
@@ -1182,6 +1501,9 @@ DiffView::DiffView(QWidget *parent)
         QAction *wrap = menu->addAction(tr("Wrap long lines"));
         wrap->setCheckable(true);
         connect(wrap, &QAction::triggered, this, [](bool on) { setWrapLines(on); });
+        QAction *syntax = menu->addAction(tr("Syntax colors"));
+        syntax->setCheckable(true);
+        connect(syntax, &QAction::triggered, this, [](bool on) { setSyntaxColours(on); });
         menu->addSection(tr("Context lines"));
         auto *group = new QActionGroup(menu);
         QList<QPair<QAction *, int>> contexts;
@@ -1197,10 +1519,11 @@ DiffView::DiffView(QWidget *parent)
                 emit optionsChanged();
             });
         }
-        connect(menu, &QMenu::aboutToShow, this, [ws, wrap, contexts] {
+        connect(menu, &QMenu::aboutToShow, this, [ws, wrap, syntax, contexts] {
             QSignalBlocker block(ws);
             ws->setChecked(ignoreWhitespace());
             wrap->setChecked(wrapLines());
+            syntax->setChecked(syntaxColours());
             for (const auto &c : contexts)
                 c.first->setChecked(c.second == contextLines());
         });
@@ -1236,6 +1559,7 @@ DiffView::DiffView(QWidget *parent)
     connect(m_unifiedBtn, &QToolButton::clicked, this, [this] { setSplit(false); });
     connect(m_splitBtn, &QToolButton::clicked, this, [this] { setSplit(true); });
     v->addWidget(m_header);
+    v->addWidget(createFindBar());
 
     m_stack = new QStackedWidget;
     m_unified = new UnifiedDiffView;
@@ -1318,6 +1642,165 @@ void DiffView::setWrapLines(bool on)
             view->m_splitView->setWrap(on);
             emit view->wrapChanged(on);
         }
+}
+
+bool DiffView::syntaxColours()
+{
+    return QSettings().value(QStringLiteral("diffSyntax"), true).toBool();
+}
+
+void DiffView::setSyntaxColours(bool on)
+{
+    if (on == syntaxColours())
+        return;
+    QSettings().setValue(QStringLiteral("diffSyntax"), on);
+    const QWidgetList all = QApplication::allWidgets();
+    for (QWidget *w : all)
+        if (auto *view = qobject_cast<DiffView *>(w); view && view->m_hasDiff)
+            view->showCurrent(true);
+}
+
+QWidget *DiffView::createFindBar()
+{
+    m_findBar = new QWidget;
+    m_findBar->setObjectName(QStringLiteral("diffFindBar"));
+    m_findBar->setAttribute(Qt::WA_StyledBackground);
+    auto *h = new QHBoxLayout(m_findBar);
+    h->setContentsMargins(10, 4, 10, 4);
+    h->setSpacing(4);
+    m_findEdit = new QLineEdit;
+    m_findEdit->setPlaceholderText(tr("Find in this diff"));
+    m_findEdit->setAccessibleName(m_findEdit->placeholderText());
+    m_findEdit->setMinimumWidth(80);
+    m_findEdit->setMaximumWidth(360);
+    h->addWidget(m_findEdit, 1);
+    m_findCount = new QLabel;
+    m_findCount->setObjectName(QStringLiteral("sectionLabel"));
+    h->addWidget(m_findCount);
+    h->addStretch();
+    auto button = [h](const QString &text, const QString &tip) {
+        auto *b = new QToolButton;
+        b->setObjectName(QStringLiteral("flatTool"));
+        b->setText(text);
+        b->setToolTip(tip);
+        b->setAccessibleName(tip);
+        b->setCursor(Qt::PointingHandCursor);
+        b->setFocusPolicy(Qt::NoFocus);
+        h->addWidget(b);
+        return b;
+    };
+    m_findCase = button(QStringLiteral("Aa"), tr("Match case"));
+    m_findCase->setCheckable(true);
+    connect(m_findCase, &QToolButton::toggled, this, [this] {
+        updateSearch();
+        findStep(true);
+    });
+    connect(button(QStringLiteral("↑"), tr("Previous match (Shift+Enter)")), &QToolButton::clicked, this, [this] { findStep(false); });
+    connect(button(QStringLiteral("↓"), tr("Next match (Enter)")), &QToolButton::clicked, this, [this] { findStep(true); });
+    connect(button(QStringLiteral("✕"), tr("Close (Esc)")), &QToolButton::clicked, this, &DiffView::closeFind);
+    connect(m_findEdit, &QLineEdit::textChanged, this, [this] {
+        updateSearch();
+        findStep(true); // from the top of what is on screen
+    });
+    m_findBar->hide();
+    return m_findBar;
+}
+
+void DiffView::openFind()
+{
+    if (!m_hasDiff)
+        return;
+    const QString selected = m_split ? QString() : m_unified->textCursor().selectedText();
+    m_findBar->show();
+    if (!selected.isEmpty() && !selected.contains(QChar::ParagraphSeparator))
+        m_findEdit->setText(selected);
+    m_findEdit->setFocus();
+    m_findEdit->selectAll();
+    updateSearch();
+    findStep(true);
+}
+
+void DiffView::closeFind()
+{
+    const bool hadFocus = m_findEdit->hasFocus();
+    m_findBar->hide();
+    updateSearch();
+    if (hadFocus)
+        m_stack->currentWidget()->setFocus();
+}
+
+void DiffView::find()
+{
+    if (m_findBar->isHidden() || m_findEdit->text().isEmpty())
+        openFind();
+    else
+        findStep(true);
+}
+
+void DiffView::findStep(bool forward)
+{
+    if (!m_hasDiff || m_findBar->isHidden())
+        return;
+    if (m_split)
+        m_splitView->stepSearch(forward);
+    else
+        m_unified->stepSearch(forward);
+    updateFindCount();
+}
+
+// Lists the matches again, after the text searched for or the diff has changed.
+void DiffView::updateSearch()
+{
+    const QString text = m_findBar->isHidden() ? QString() : m_findEdit->text();
+    const Qt::CaseSensitivity cs = m_findCase->isChecked() ? Qt::CaseSensitive : Qt::CaseInsensitive;
+    if (m_split)
+        m_splitView->setSearch(text, cs);
+    else
+        m_unified->setSearch(text, cs);
+    updateFindCount();
+}
+
+void DiffView::updateFindCount()
+{
+    const DiffSearch &s = m_split ? m_splitView->search() : m_unified->search();
+    const int n = int(s.matches.size());
+    const QString total = n >= DiffSearch::kMaxMatches ? QStringLiteral("%1+").arg(n) : QString::number(n);
+    m_findCount->setText(!m_hasDiff || s.text.isEmpty() ? QString()
+                         : n == 0                       ? tr("No matches")
+                         : s.current >= 0               ? tr("%1 of %2").arg(s.current + 1).arg(total)
+                         : n == 1                       ? tr("1 match")
+                                                        : tr("%1 matches").arg(total));
+}
+
+// The window has its own Ctrl+F (find a commit): inside the diff, the key belongs to the diff.
+bool DiffView::event(QEvent *e)
+{
+    if (e->type() == QEvent::ShortcutOverride && m_hasDiff) {
+        auto *k = static_cast<QKeyEvent *>(e);
+        if (k->matches(QKeySequence::Find) || k->key() == Qt::Key_F3) {
+            e->accept();
+            return true;
+        }
+    }
+    return QWidget::event(e);
+}
+
+void DiffView::keyPressEvent(QKeyEvent *e)
+{
+    const bool open = !m_findBar->isHidden();
+    const bool enter = e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter;
+    if (m_hasDiff && e->matches(QKeySequence::Find))
+        openFind();
+    else if (m_hasDiff && e->key() == Qt::Key_F3 && !(e->modifiers() & Qt::ShiftModifier))
+        find();
+    else if (open && (e->key() == Qt::Key_F3 || (enter && m_findEdit->hasFocus())))
+        findStep(!(e->modifiers() & Qt::ShiftModifier));
+    else if (open && enter)
+        e->ignore();
+    else if (open && e->key() == Qt::Key_Escape)
+        closeFind();
+    else
+        QWidget::keyPressEvent(e);
 }
 
 int DiffView::contextLines()
@@ -1430,6 +1913,8 @@ void DiffView::setImages(const ImageVersion &before, const ImageVersion &after)
     m_unifiedBtn->hide(); // no text to lay out
     m_splitBtn->hide();
     m_optionsBtn->hide();
+    m_findBtn->hide();
+    m_findBar->hide();
     QString html;
     if (before.present && after.present && before.bytes > 0 && after.bytes > 0) {
         const qint64 d = after.bytes - before.bytes;
@@ -1454,8 +1939,11 @@ void DiffView::setMessage(const QString &message)
     m_text.clear();
     m_lines.clear();
     m_hasDiff = false;
+    m_findBtn->show();
+    m_findBtn->setEnabled(false);
     m_unified->clearDiff();
     m_splitView->clearDiff();
+    updateFindCount();
     m_added = m_removed = 0;
     m_stats->clear();
     m_message->setText(message);
@@ -1472,6 +1960,8 @@ void DiffView::setDiff(QString text, bool keepScroll)
     m_text = text;
     m_lines = text.size() > kMaxDiffChars ? QStringList() : text.split(QLatin1Char('\n'));
     m_hasDiff = true;
+    m_findBtn->show();
+    m_findBtn->setEnabled(true);
     m_unifiedBtn->show();
     m_splitBtn->show();
     m_optionsBtn->show();
@@ -1513,18 +2003,21 @@ void DiffView::showCurrent(bool keepScroll)
     updateStats();
 
     QStringList lines = text.split(QLatin1Char('\n'));
-    const QVector<DiffLineRole> roles = displayRoles(lines);
+    QVector<int> titles;
+    const QVector<DiffLineRole> roles = displayRoles(lines, &titles);
+    const QVector<LineSyntax> syntax = syntaxColours() ? syntaxOf(lines, titles) : QVector<LineSyntax>();
 
     // Only the visible renderer holds the diff; the other one is emptied to save memory.
     if (m_split) {
         m_unified->clearDiff();
-        m_splitView->setDiff(lines, roles, keepScroll);
+        m_splitView->setDiff(lines, roles, syntax, keepScroll);
         m_stack->setCurrentWidget(m_splitView);
     } else {
         m_splitView->clearDiff();
-        m_unified->setDiff(lines, roles, keepScroll);
+        m_unified->setDiff(lines, roles, syntax, keepScroll);
         m_stack->setCurrentWidget(m_unified);
     }
+    updateSearch();
 }
 
 void DiffView::changeEvent(QEvent *e)

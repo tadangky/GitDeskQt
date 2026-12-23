@@ -93,6 +93,12 @@ Settings, git config and HOME are redirected to a temporary folder; nothing of y
   the file then shows a partial checkbox. Works in both unified and split view, for modified files.
 - **Amend** the last commit (checkbox above the Commit button, or History → right-click the top commit) and
   **undo** the last commit (its changes and message come back); both warn if the commit was already pushed
+- **Find in the diff**: F3, or Ctrl+F while the diff has the focus (elsewhere Ctrl+F finds commits). Enter / Shift+Enter
+  go to the next / previous match, Esc closes the bar
+- **Syntax colors** in diffs for common languages, chosen by file name (Options → Syntax colors turns them off)
+- **Patch files**: right-click changed files, a changelist or commits → Save as patch…; Repository → Apply patch… shows the
+  changes first, then changes the files only or creates the commits with their messages and authors. A patch that does
+  not fit changes nothing
 - **Tags**: create (lightweight or annotated) from History, shown as chips; push or delete them; push all tags
 - **Cherry-pick** commits from another branch (Branch → Cherry-pick from branch…, pick commits in a list)
 - **Rebase** the current branch onto another (Branch → Rebase current branch onto…) and **force push with lease**
@@ -105,6 +111,8 @@ Settings, git config and HOME are redirected to a temporary folder; nothing of y
 - **Branch graph**: the list under History shows the current branch, all branches or any single one, with coloured
   lines where branches split and merge (View → Show branch graph in History). **Filter…** limits it by author, dates
   and folder or file
+- **Find commits by code**: **Filter… → Code** lists the commits that add or remove a text (`git log -S`, any case). It
+  reads every change, so add a path or a date in a large repository
 - **File history** and **Annotate** (right-click a file in Changes or in a commit): every commit that changed the file,
   across renames, and who last changed each line, with that commit's diff below and "Before this commit" to go further back
 - **Restore one file** as it was at, or just before, any commit (right-click a file in a commit)
@@ -139,7 +147,8 @@ File → Open app settings folder opens it. Set `GITDESK_CONFIG_DIR` to use anot
 - Hosts without a connected account use git's own credential helper (Git Credential Manager, an SSH key, …).
 - Commits cannot be split, and a range that contains a merge commit cannot be reordered, edited or dropped.
 - Line picking works for modified files only (not new, deleted or renamed files) and not during a merge.
-- No syntax highlighting.
+- Syntax colors come from a small built-in scanner (comments, strings, numbers, keywords), not a parser. Annotate and the
+  merge editor have none.
 
 ## Security notes
 
@@ -155,12 +164,12 @@ File → Open app settings folder opens it. Set `GITDESK_CONFIG_DIR` to use anot
 
 | File | Purpose |
 |---|---|
-| `src/git/` | Runs git asynchronously, parses its output, computes the branch graph |
-| `src/diff/` | Diff pane (unified and split), image previews, and the text pane used by Annotate and the merge editor |
+| `src/git/` | Runs git asynchronously, parses its output, reads patch files, computes the branch graph |
+| `src/diff/` | Diff pane (unified and split), syntax colors (`Syntax.cpp`: one table entry per language), image previews, and the text pane used by Annotate and the merge editor |
 | `src/dialogs/` | Clone, git settings, file history, annotate and merge editor windows |
 | `src/hosting/` | Accounts (QtKeychain), GitHub / GitLab REST calls, askpass helper and their dialogs |
 | `src/ui/` | Theme and stylesheet, icons painted with QPainter, shared widgets and list delegates |
-| `src/mainwindow/` | The main window, one file per area: `MainWindow` (layout, menus), `…Repositories` (open, refresh), `…Changes`, `…Changelists`, `…Commit`, `…History`, `…Files`, `…Rewrite`, `…Branches`, `…Conflicts`, `…Remote`; `…Shared` holds common helpers |
+| `src/mainwindow/` | The main window, one file per area: `MainWindow` (layout, menus), `…Repositories` (open, refresh), `…Changes`, `…Changelists`, `…Commit`, `…History`, `…Files`, `…Rewrite`, `…Branches`, `…Conflicts`, `…Patches`, `…Remote`; `…Shared` holds common helpers |
 | `packaging/linux/` | `.desktop` file for the Linux application menu |
 
 Starting a git process costs 30–70 ms on Windows, so a refresh first reads where HEAD, the branches and the tags point,

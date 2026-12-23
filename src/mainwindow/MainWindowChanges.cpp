@@ -469,6 +469,7 @@ void MainWindow::changesContextMenu(const QPoint &pos)
     menu.addSeparator();
     menu.addAction(indexes.size() == 1 ? tr("Discard changes…") : tr("Discard %1 files…").arg(indexes.size()),
                    this, [this, indexes] { discardChanges(indexes); });
+    menu.addAction(tr("Save as patch…"), this, [this, selPaths] { saveChangesPatch(selPaths); });
     menu.addSeparator();
     if (indexes.size() == 1) {
         menu.addAction(tr("Open file"), this, [this, first] { openFile(absPath(first.path)); });

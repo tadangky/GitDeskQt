@@ -59,12 +59,16 @@ set(GITDESK_SOURCES
     src/diff/DiffView.h
     src/diff/ImageDiffView.cpp
     src/diff/ImageDiffView.h
+    src/diff/Syntax.cpp
+    src/diff/Syntax.h
     src/git/CommitGraph.cpp
     src/git/CommitGraph.h
     src/git/GitRunner.cpp
     src/git/GitRunner.h
     src/git/GitTypes.cpp
     src/git/GitTypes.h
+    src/git/Patch.cpp
+    src/git/Patch.h
     src/hosting/Hosting.cpp
     src/hosting/Hosting.h
     src/hosting/HostingDialogs.cpp
@@ -78,6 +82,7 @@ set(GITDESK_SOURCES
     src/mainwindow/MainWindowConflicts.cpp
     src/mainwindow/MainWindowFiles.cpp
     src/mainwindow/MainWindowHistory.cpp
+    src/mainwindow/MainWindowPatches.cpp
     src/mainwindow/MainWindowRemote.cpp
     src/mainwindow/MainWindowRepositories.cpp
     src/mainwindow/MainWindowRewrite.cpp

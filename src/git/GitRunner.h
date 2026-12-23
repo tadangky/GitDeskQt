@@ -1,8 +1,11 @@
 #pragma once
 
+#include <QHash>
 #include <QObject>
 #include <QStringList>
 #include <functional>
+
+class QProcess;
 
 struct GitResult
 {
@@ -26,11 +29,16 @@ public:
 
     // stdinData is written to git's stdin (e.g. for --pathspec-from-file=-).
     // When reportProgress is true, the last stderr line is emitted via progress().
-    void run(const QString &workDir,
-             const QStringList &args,
-             Callback cb,
-             const QByteArray &stdinData = {},
-             bool reportProgress = false);
+    // `env` is added to the environment. The process deletes itself when it ends: keep it in a QPointer.
+    QProcess *run(const QString &workDir,
+                  const QStringList &args,
+                  Callback cb,
+                  const QByteArray &stdinData = {},
+                  bool reportProgress = false,
+                  const QHash<QString, QString> &env = {});
+
+    // Ends a command that is no longer needed (one that only reads); its callback gets a failed result.
+    static void cancel(QProcess *process);
 
     int runningCount() const { return m_running; }
 

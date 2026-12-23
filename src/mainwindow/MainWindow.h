@@ -7,6 +7,7 @@
 #include <QElapsedTimer>
 #include <QHash>
 #include <QMainWindow>
+#include <QPointer>
 #include <QSet>
 #include <QStringList>
 #include <functional>
@@ -21,6 +22,7 @@ class QLineEdit;
 class QListWidget;
 class QListWidgetItem;
 class QPlainTextEdit;
+class QProcess;
 class QProgressBar;
 class QPushButton;
 class QSplitter;
@@ -124,7 +126,8 @@ private:
         QString author;
         QDate since, until;
         QString path;
-        bool active() const { return !author.isEmpty() || since.isValid() || until.isValid() || !path.isEmpty(); }
+        QString code; // text that the commit adds or removes
+        bool active() const { return !author.isEmpty() || since.isValid() || until.isValid() || !path.isEmpty() || !code.isEmpty(); }
     };
     bool plainLog() const; // the current branch without filters: m_commits is HEAD and its ancestors
     void setLogScope(const QString &scope);
@@ -151,6 +154,13 @@ private:
     void cherryPickCommits(const QStringList &shas);
     void reviewPush(std::function<void()> go);
     void openMergeEditor(const QString &path);
+
+    // patch files; without `file` the user is asked where to save
+    void writePatch(const QByteArray &patch, const QString &suggestedName, QString file);
+    void saveChangesPatch(const QStringList &paths, const QString &file = {});
+    void saveCommitsPatch(const QStringList &shas, const QString &file = {});
+    void choosePatch();
+    void applyPatch(const QString &file);
 
     // branches
     void showBranchPopup();
@@ -301,6 +311,7 @@ private:
     QAction *m_actEditor = nullptr;
     QAction *m_actSquashMerge = nullptr;
     QAction *m_actSubmodules = nullptr;
+    QAction *m_actApplyPatch = nullptr;
     QAction *m_actStashes = nullptr;
     QAction *m_actRenameBranch = nullptr;
     QAction *m_actNewBranch = nullptr;
@@ -358,6 +369,8 @@ private:
     QVector<CommitInfo> m_commits;
     QString m_historyKey;
     quint64 m_historyToken = 0;
+    QPointer<QProcess> m_logProcess; // the log being read, and what for
+    QByteArray m_logRunning;
     QByteArray m_refsKey;      // HEAD, branches and tags as of the last refresh
     QByteArray m_trackKey;     // m_refsKey that m_ahead / m_behind belong to
     QByteArray m_logKey;       // logKey() of the listed commits

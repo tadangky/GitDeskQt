@@ -24,12 +24,14 @@
 #include <QListWidget>
 #include <QMenu>
 #include <QMessageBox>
+#include <QProcess>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QTabWidget>
 #include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
+#include <algorithm>
 
 namespace {
 
@@ -83,10 +85,12 @@ void MainWindow::updateLogBar()
         parts << tr("from %1").arg(m_logFilter.since.toString(Qt::ISODate));
     if (m_logFilter.until.isValid())
         parts << tr("to %1").arg(m_logFilter.until.toString(Qt::ISODate));
+    if (!m_logFilter.code.isEmpty())
+        parts << tr("changing \"%1\"").arg(m_logFilter.code);
     if (!m_logFilter.path.isEmpty())
         parts << tr("in %1").arg(m_logFilter.path);
     m_filterButton->setText(parts.isEmpty() ? tr("Filter…") : parts.join(QStringLiteral(", ")));
-    m_filterButton->setToolTip(parts.isEmpty() ? tr("Show only commits by author, date or folder") : m_filterButton->text());
+    m_filterButton->setToolTip(parts.isEmpty() ? tr("Show only commits by author, date, folder or changed code") : m_filterButton->text());
     m_filterClear->setVisible(!parts.isEmpty());
 }
 
@@ -141,6 +145,13 @@ void MainWindow::editLogFilter()
     path->setPlaceholderText(tr("Folder or file, e.g. src/ui"));
     grid->addWidget(new QLabel(tr("Path")), 3, 0);
     grid->addWidget(path, 3, 1);
+    auto *code = new QLineEdit(m_logFilter.code);
+    code->setObjectName(QStringLiteral("filterCode"));
+    code->setPlaceholderText(tr("Text that the commit adds or removes"));
+    code->setToolTip(tr("Finds the commits where this text appears or goes away, in upper or lower case.\n"
+                        "This reads every change, so it can take a while in a large repository; a path or a date makes it faster."));
+    grid->addWidget(new QLabel(tr("Code")), 4, 0);
+    grid->addWidget(code, 4, 1);
     v->addLayout(grid);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     v->addWidget(buttons);
@@ -157,6 +168,8 @@ void MainWindow::editLogFilter()
     f.path = QDir::fromNativeSeparators(path->text().trimmed());
     while (f.path.endsWith(QLatin1Char('/')))
         f.path.chop(1);
+    if (!code->text().trimmed().isEmpty())
+        f.code = code->text(); // spaces at the ends count
     setLogFilter(f);
 }
 
@@ -164,8 +177,12 @@ QStringList MainWindow::logArgs() const
 {
     QStringList args{QStringLiteral("--literal-pathspecs"), QStringLiteral("log"), QStringLiteral("-n"), QStringLiteral("500"),
                      QString::fromLatin1(GitParse::kLogFormat)};
+    if (!m_logFilter.author.isEmpty() || !m_logFilter.code.isEmpty())
+        args << QStringLiteral("-i"); // for both
+    if (!m_logFilter.code.isEmpty())
+        args << QStringLiteral("-S") + m_logFilter.code;
     if (!m_logFilter.author.isEmpty())
-        args << QStringLiteral("-i") << QStringLiteral("--fixed-strings") << QStringLiteral("--author=") + m_logFilter.author;
+        args << QStringLiteral("--fixed-strings") << QStringLiteral("--author=") + m_logFilter.author;
     if (m_logFilter.since.isValid())
         args << QStringLiteral("--since=%1T00:00:00").arg(m_logFilter.since.toString(Qt::ISODate));
     if (m_logFilter.until.isValid())
@@ -182,6 +199,13 @@ QStringList MainWindow::logArgs() const
 
 void MainWindow::loadHistory()
 {
+    const QByteArray key = logKey();
+    const QByteArray running = m_repo.toUtf8() + '\n' + key;
+    // A search through the changes can take longer than the time to the next refresh: let it finish.
+    if (m_hasHead && m_logProcess && m_logRunning == running)
+        return;
+    const quint64 token = ++m_historyToken; // the branch or filter may change while git is running
+    GitRunner::cancel(m_logProcess); // its answer is no longer wanted
     if (!m_hasHead) {
         m_commits.clear();
         m_historyKey.clear();
@@ -189,12 +213,21 @@ void MainWindow::loadHistory()
         m_commitFiles->clear();
         return;
     }
-    const int gen = m_refreshGen;
-    const quint64 token = ++m_historyToken; // the branch or filter may change while git is running
     const QString repo = m_repo;
-    m_git->run(repo, logArgs(), [this, gen, token, repo, key = logKey()](const GitResult &r) {
-        if (gen != m_refreshGen || token != m_historyToken || repo != m_repo)
+    const QString searching = tr("Searching the changes of every commit…");
+    if (!m_logFilter.code.isEmpty())
+        m_statusLabel->setText(searching);
+    else if (m_statusLabel->text() == searching)
+        m_statusLabel->clear(); // of a search that has just been cancelled
+    m_logRunning = running;
+    m_logProcess = m_git->run(repo, logArgs(), [this, token, repo, key, searching](const GitResult &r) {
+        if (token != m_historyToken)
             return;
+        m_logRunning.clear();
+        if (repo != m_repo)
+            return;
+        if (m_statusLabel->text() == searching)
+            m_statusLabel->clear();
         if (!r.ok() && !m_logScope.isEmpty()) { // the branch is gone
             setLogScope(QString());
             return;
@@ -439,6 +472,9 @@ void MainWindow::historyContextMenu(const QPoint &pos)
         return;
     const QString sha = item->data(kRoleIndex).toString();
     QMenu menu(this);
+    auto anyMerge = [this](const QStringList &shas) { // a merge has no patch
+        return std::any_of(m_commits.cbegin(), m_commits.cend(), [&](const CommitInfo &c) { return c.parents.size() > 1 && shas.contains(c.sha); });
+    };
     const auto selected = m_historyList->selectedItems();
     if (selected.size() > 1 && selected.contains(item)) {
         QStringList shas;
@@ -450,6 +486,7 @@ void MainWindow::historyContextMenu(const QPoint &pos)
         if (!m_logScope.isEmpty())
             menu.addAction(tr("Cherry-pick %1 commits…").arg(shas.size()), this, [this, shas] { cherryPickCommits(shas); })
                 ->setEnabled(m_operation == Operation::None);
+        menu.addAction(tr("Save as patch…"), this, [this, shas] { saveCommitsPatch(shas); })->setEnabled(!anyMerge(shas));
         menu.addAction(tr("Copy SHAs"), this, [shas] { QGuiApplication::clipboard()->setText(shas.join(QLatin1Char('\n'))); });
         menu.exec(m_historyList->viewport()->mapToGlobal(pos));
         return;
@@ -459,6 +496,7 @@ void MainWindow::historyContextMenu(const QPoint &pos)
         ->setEnabled(m_operation == Operation::None && !(m_branch.isEmpty() && sha == m_headSha)); // already there
     menu.addAction(tr("Create branch from this commit…"), this, [this, sha] { newBranch(sha); });
     menu.addAction(tr("Create tag…"), this, [this, sha] { createTag(sha); });
+    menu.addAction(tr("Save as patch…"), this, [this, sha] { saveCommitsPatch({sha}); })->setEnabled(!anyMerge({sha}));
     QStringList tags;
     for (const QString &ref : item->data(CommitDelegate::RefsRole).toStringList())
         if (ref.startsWith(QLatin1String("tag: ")))

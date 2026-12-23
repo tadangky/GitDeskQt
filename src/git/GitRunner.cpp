@@ -11,6 +11,7 @@
 #    define NOMINMAX
 #  endif
 #  include <windows.h>
+#  include <tlhelp32.h>
 #endif
 
 // "Counting objects: 50% (2/4)", "remote: Compressing objects: …", "Total 3 (delta 0)…": progress, not the error.
@@ -46,6 +47,53 @@ QByteArray nulJoin(const QStringList &paths)
     return b;
 }
 
+#ifdef Q_OS_WIN
+static quint64 creationTime(HANDLE process)
+{
+    FILETIME created{}, exited, kernel, user;
+    if (!GetProcessTimes(process, &created, &exited, &kernel, &user))
+        return 0;
+    return (quint64(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+}
+
+// Git for Windows puts a small launcher on the PATH (cmd\git.exe) that starts the real git and waits for it.
+// Killing the launcher would leave git running.
+static void killChildren(DWORD pid)
+{
+    const HANDLE parent = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!parent)
+        return;
+    const quint64 started = creationTime(parent);
+    CloseHandle(parent);
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE)
+        return;
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof entry;
+    for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
+        if (entry.th32ParentProcessID != pid || _wcsicmp(entry.szExeFile, L"git.exe") != 0)
+            continue;
+        const HANDLE child = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
+        if (!child)
+            continue;
+        if (started && creationTime(child) >= started) // process ids are reused: an older one is not our child
+            TerminateProcess(child, 1);
+        CloseHandle(child);
+    }
+    CloseHandle(snapshot);
+}
+#endif
+
+void GitRunner::cancel(QProcess *process)
+{
+    if (!process || process->state() == QProcess::NotRunning)
+        return;
+#ifdef Q_OS_WIN
+    killChildren(DWORD(process->processId()));
+#endif
+    process->kill();
+}
+
 static const QProcessEnvironment &gitEnvironment()
 {
     static const QProcessEnvironment env = [] {
@@ -74,11 +122,12 @@ GitRunner::GitRunner(QObject *parent)
 {
 }
 
-void GitRunner::run(const QString &workDir,
-                    const QStringList &args,
-                    Callback cb,
-                    const QByteArray &stdinData,
-                    bool reportProgress)
+QProcess *GitRunner::run(const QString &workDir,
+                         const QStringList &args,
+                         Callback cb,
+                         const QByteArray &stdinData,
+                         bool reportProgress,
+                         const QHash<QString, QString> &env)
 {
     auto *p = new QProcess(this);
     p->setProgram(QStringLiteral("git"));
@@ -92,7 +141,10 @@ void GitRunner::run(const QString &workDir,
     p->setArguments(full);
     if (!workDir.isEmpty())
         p->setWorkingDirectory(workDir);
-    p->setProcessEnvironment(gitEnvironment());
+    QProcessEnvironment environment = gitEnvironment();
+    for (auto it = env.cbegin(); it != env.cend(); ++it)
+        environment.insert(it.key(), it.value());
+    p->setProcessEnvironment(environment);
 #ifdef Q_OS_WIN
     p->setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *a) {
         a->flags |= CREATE_NO_WINDOW;
@@ -155,4 +207,5 @@ void GitRunner::run(const QString &workDir,
     if (!stdinData.isEmpty())
         p->write(stdinData);
     p->closeWriteChannel();
+    return p;
 }
