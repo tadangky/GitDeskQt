@@ -1,7 +1,7 @@
-#include "CommitHeader.h"
+#include "ui/CommitHeader.h"
 
-#include "GitTypes.h"
-#include "Theme.h"
+#include "git/GitTypes.h"
+#include "ui/Theme.h"
 
 #include <QApplication>
 #include <QClipboard>

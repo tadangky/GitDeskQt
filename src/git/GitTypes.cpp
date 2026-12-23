@@ -1,10 +1,11 @@
-#include "GitTypes.h"
+#include "git/GitTypes.h"
 
 #include <QRegularExpression>
 #include <QSet>
 
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QHash>
 #include <QList>
 #include <QLocale>
 #include <QSettings>
@@ -54,6 +55,77 @@ QVector<FileChange> nameStatus(const QByteArray &raw)
     return list;
 }
 
+// Starts with the record separator, so that --name-status output belongs to the commit before it.
+const char kLogFormat[] = "--format=%x1e%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%s%x1f%D%x1f%P%x1f";
+
+QVector<FileCommit> fileLog(const QByteArray &raw)
+{
+    QVector<FileCommit> list;
+    for (const QByteArray &rec : raw.split('\x1e')) {
+        const QVector<CommitInfo> one = log(rec);
+        if (one.isEmpty())
+            continue;
+        const QVector<FileChange> files = nameStatus(rec.mid(rec.lastIndexOf('\x1f') + 1));
+        if (!files.isEmpty()) // merges list no files
+            list.push_back({one.first(), files.first()});
+    }
+    return list;
+}
+
+Blame blame(const QByteArray &raw)
+{
+    Blame b;
+    QHash<QByteArray, int> known;
+    int current = -1;
+    qint64 time = 0;
+    for (qsizetype pos = 0; pos < raw.size();) {
+        qsizetype end = raw.indexOf('\n', pos);
+        if (end < 0)
+            end = raw.size();
+        const QByteArray line = raw.mid(pos, end - pos);
+        pos = end + 1;
+        if (line.startsWith('\t')) {
+            QByteArray text = line.mid(1);
+            if (text.endsWith('\r'))
+                text.chop(1);
+            b.lines << QString::fromUtf8(text);
+            b.lineCommit << current;
+            current = -1;
+            continue;
+        }
+        const qsizetype sp = line.indexOf(' ');
+        const QByteArray key = sp < 0 ? line : line.left(sp);
+        const QByteArray value = sp < 0 ? QByteArray() : line.mid(sp + 1);
+        if (current < 0) { // "<sha> <old line> <new line> [<lines in group>]"
+            auto it = known.constFind(key);
+            if (it == known.constEnd()) {
+                it = known.insert(key, int(b.commits.size()));
+                BlameCommit c;
+                c.sha = QString::fromLatin1(key);
+                b.commits << c;
+            }
+            current = it.value();
+            continue;
+        }
+        BlameCommit &c = b.commits[current];
+        if (key == "author")
+            c.author = QString::fromUtf8(value);
+        else if (key == "author-time")
+            time = value.toLongLong();
+        else if (key == "author-tz")
+            c.date = QDateTime::fromSecsSinceEpoch(time);
+        else if (key == "summary")
+            c.summary = QString::fromUtf8(value);
+        else if (key == "filename")
+            c.path = QString::fromUtf8(value);
+        else if (key == "previous") {
+            c.previousSha = QString::fromLatin1(value.left(value.indexOf(' ')));
+            c.previousPath = QString::fromUtf8(value.mid(value.indexOf(' ') + 1));
+        }
+    }
+    return b;
+}
+
 QVector<CommitInfo> log(const QByteArray &raw)
 {
     QVector<CommitInfo> list;
@@ -73,6 +145,8 @@ QVector<CommitInfo> log(const QByteArray &raw)
         c.subject = QString::fromUtf8(f[5]);
         if (f.size() > 6)
             c.refs = QString::fromUtf8(f[6]).trimmed().split(QStringLiteral(", "), Qt::SkipEmptyParts);
+        if (f.size() > 7)
+            c.parents = QString::fromUtf8(f[7]).split(QLatin1Char(' '), Qt::SkipEmptyParts);
         list.push_back(c);
     }
     return list;

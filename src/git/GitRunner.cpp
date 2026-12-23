@@ -1,4 +1,4 @@
-#include "GitRunner.h"
+#include "git/GitRunner.h"
 
 #include <QRegularExpression>
 #include <QCoreApplication>

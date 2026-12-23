@@ -1,4 +1,4 @@
-#include "HostingDialogs.h"
+#include "hosting/HostingDialogs.h"
 
 #include <QCheckBox>
 #include <QComboBox>

@@ -1,6 +1,7 @@
-#include "Widgets.h"
+#include "ui/Widgets.h"
 
-#include "Theme.h"
+#include "git/CommitGraph.h"
+#include "ui/Theme.h"
 
 #include <QApplication>
 #include <QKeyEvent>
@@ -285,6 +286,55 @@ QSize CommitDelegate::sizeHint(const QStyleOptionViewItem &opt, const QModelInde
     return QSize(200, fm.height() * 2 + 20);
 }
 
+namespace {
+// Draws the lines of the branch graph; returns the width it takes (0 without a graph).
+int paintGraph(QPainter *p, const QModelIndex &idx, const QRect &area)
+{
+    const QVariant v = idx.data(CommitDelegate::GraphRole);
+    if (!v.isValid())
+        return 0;
+    constexpr int kStep = 12;
+    constexpr int kMaxLanes = 10; // further lanes are drawn on top of the last one
+    const GraphRow row = v.value<GraphRow>();
+    const ThemeColors &c = Theme::colors();
+    const QColor palette[] = {c.accent, c.success, c.warning, c.danger, c.dark ? QColor(0xb8, 0x9b, 0xf2) : QColor(0x7b, 0x58, 0xcf), c.muted};
+    auto color = [&palette](int i) { return palette[i % int(std::size(palette))]; };
+    auto x = [&area](int lane) { return area.left() + 4 + qMin(lane, kMaxLanes - 1) * kStep; };
+    const qreal top = area.top(), bottom = area.top() + area.height(), mid = (top + bottom) / 2;
+    p->setBrush(Qt::NoBrush);
+    for (const GraphRow::Line &l : row.lines) {
+        p->setPen(QPen(color(l.color), 1.8));
+        const qreal y1 = l.part == GraphRow::Line::OutOfCommit ? mid : top;
+        const qreal y2 = l.part == GraphRow::Line::IntoCommit ? mid : bottom;
+        const QPointF a(x(l.from), y1), b(x(l.to), y2);
+        if (l.from == l.to) {
+            p->drawLine(a, b);
+        } else {
+            QPainterPath path(a);
+            path.cubicTo(QPointF(a.x(), (y1 + y2) / 2), QPointF(b.x(), (y1 + y2) / 2), b);
+            p->drawPath(path);
+        }
+    }
+    p->setPen(QPen(color(row.color), 2));
+    p->setBrush(row.merge ? c.panel : color(row.color)); // merges are hollow
+    p->drawEllipse(QPointF(x(row.lane), mid), 3.6, 3.6);
+    return qMin(row.width, kMaxLanes) * kStep + 4;
+}
+} // namespace
+
+QListWidgetItem *makeCommitItem(const CommitInfo &c)
+{
+    auto *item = new QListWidgetItem(c.subject);
+    item->setData(CommitDelegate::ShaRole, c.sha);
+    item->setData(CommitDelegate::AuthorRole, c.author);
+    item->setData(CommitDelegate::DateRole, c.date);
+    item->setData(CommitDelegate::TimeRole, GitParse::dateTime(c.date));
+    item->setData(CommitDelegate::ShortShaRole, c.shortSha);
+    item->setData(CommitDelegate::RefsRole, c.refs);
+    item->setToolTip(QStringLiteral("%1\n%2 <%3>\n%4").arg(c.sha, c.author, c.email, c.date));
+    return item;
+}
+
 void CommitDelegate::paint(QPainter *p, const QStyleOptionViewItem &opt, const QModelIndex &idx) const
 {
     const ThemeColors &c = Theme::colors();
@@ -316,6 +366,7 @@ void CommitDelegate::paint(QPainter *p, const QStyleOptionViewItem &opt, const Q
 
     const QFontMetrics fmSub(subjectFont), fmMeta(metaFont), fmSha(shaFont);
     const int pad = 12;
+    const int left = r.left() + pad + paintGraph(p, idx, QRect(r.left() + pad, opt.rect.top(), 0, opt.rect.height()));
     const int shaW = fmSha.horizontalAdvance(sha) + 12;
     const int top = r.top() + 9;
 
@@ -330,10 +381,10 @@ void CommitDelegate::paint(QPainter *p, const QStyleOptionViewItem &opt, const Q
     p->setPen(c.muted);
     p->drawText(chip, Qt::AlignCenter, sha);
 
-    const int textW = chip.left() - r.left() - pad - 8;
+    const int textW = chip.left() - left - 8;
     p->setFont(subjectFont);
     p->setPen(c.text);
-    p->drawText(QRect(r.left() + pad, top, textW, fmSub.height()), Qt::AlignLeft | Qt::AlignVCenter,
+    p->drawText(QRect(left, top, textW, fmSub.height()), Qt::AlignLeft | Qt::AlignVCenter,
                 fmSub.elidedText(subject, Qt::ElideRight, textW));
 
     // Branch / tag chips, right-aligned on the second line; they shrink before they cover the date.
@@ -350,7 +401,7 @@ void CommitDelegate::paint(QPainter *p, const QStyleOptionViewItem &opt, const Q
         ref.remove(QStringLiteral("HEAD -> "));
         if (ref == QLatin1String("HEAD"))
             continue;
-        const int room = chipsLeft - (r.left() + pad + timeW + 8);
+        const int room = chipsLeft - (left + timeW + 8);
         const int wanted = qMin(fmMeta.horizontalAdvance(ref) + 12, 160);
         const int w = qMin(wanted, room);
         if (w < qMin(wanted, 40))
@@ -369,13 +420,13 @@ void CommitDelegate::paint(QPainter *p, const QStyleOptionViewItem &opt, const Q
 
     p->setFont(metaFont);
     p->setPen(c.muted);
-    const int metaW = chipsLeft - r.left() - pad - 4;
+    const int metaW = chipsLeft - left - 4;
     // A long author name is shortened, the date is always shown in full.
     const QString sep = QStringLiteral("  \u2022  ");
     const int authorW = metaW - timeW - fmMeta.horizontalAdvance(sep) - 2;
     const QString who = fmMeta.elidedText(author, Qt::ElideRight, qMax(0, authorW));
     const QString meta = who.size() > 1 ? who + sep + time : time;
-    p->drawText(QRect(r.left() + pad, top + fmSub.height() + 3, metaW, fmMeta.height()), Qt::AlignLeft | Qt::AlignVCenter,
+    p->drawText(QRect(left, top + fmSub.height() + 3, metaW, fmMeta.height()), Qt::AlignLeft | Qt::AlignVCenter,
                 fmMeta.elidedText(meta, Qt::ElideRight, metaW));
     p->restore();
 }

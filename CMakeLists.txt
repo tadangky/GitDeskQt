@@ -43,33 +43,54 @@ endif()
 
 # Everything but main.cpp, shared with the tests.
 set(GITDESK_SOURCES
-    src/GitRunner.h
-    src/GitRunner.cpp
-    src/GitTypes.h
-    src/GitTypes.cpp
-    src/DiffView.h
-    src/DiffView.cpp
-    src/CloneDialog.h
-    src/CloneDialog.cpp
-    src/CommitHeader.h
-    src/CommitHeader.cpp
-    src/ImageDiffView.h
-    src/ImageDiffView.cpp
-    src/GitConfigDialog.h
-    src/GitConfigDialog.cpp
-    src/Hosting.h
-    src/Hosting.cpp
-    src/HostingDialogs.h
-    src/HostingDialogs.cpp
-    src/MainWindow.h
-    src/MainWindow.cpp
-    src/MainWindowOps.cpp
-    src/Theme.h
-    src/Theme.cpp
-    src/Icons.h
-    src/Icons.cpp
-    src/Widgets.h
-    src/Widgets.cpp
+    src/dialogs/BlameDialog.cpp
+    src/dialogs/BlameDialog.h
+    src/dialogs/CloneDialog.cpp
+    src/dialogs/CloneDialog.h
+    src/dialogs/CommitBrowser.cpp
+    src/dialogs/CommitBrowser.h
+    src/dialogs/GitConfigDialog.cpp
+    src/dialogs/GitConfigDialog.h
+    src/dialogs/MergeEditor.cpp
+    src/dialogs/MergeEditor.h
+    src/diff/CodePane.cpp
+    src/diff/CodePane.h
+    src/diff/DiffView.cpp
+    src/diff/DiffView.h
+    src/diff/ImageDiffView.cpp
+    src/diff/ImageDiffView.h
+    src/git/CommitGraph.cpp
+    src/git/CommitGraph.h
+    src/git/GitRunner.cpp
+    src/git/GitRunner.h
+    src/git/GitTypes.cpp
+    src/git/GitTypes.h
+    src/hosting/Hosting.cpp
+    src/hosting/Hosting.h
+    src/hosting/HostingDialogs.cpp
+    src/hosting/HostingDialogs.h
+    src/mainwindow/MainWindow.cpp
+    src/mainwindow/MainWindow.h
+    src/mainwindow/MainWindowBranches.cpp
+    src/mainwindow/MainWindowChangelists.cpp
+    src/mainwindow/MainWindowChanges.cpp
+    src/mainwindow/MainWindowCommit.cpp
+    src/mainwindow/MainWindowConflicts.cpp
+    src/mainwindow/MainWindowFiles.cpp
+    src/mainwindow/MainWindowHistory.cpp
+    src/mainwindow/MainWindowRemote.cpp
+    src/mainwindow/MainWindowRepositories.cpp
+    src/mainwindow/MainWindowRewrite.cpp
+    src/mainwindow/MainWindowShared.cpp
+    src/mainwindow/MainWindowShared.h
+    src/ui/CommitHeader.cpp
+    src/ui/CommitHeader.h
+    src/ui/Icons.cpp
+    src/ui/Icons.h
+    src/ui/Theme.cpp
+    src/ui/Theme.h
+    src/ui/Widgets.cpp
+    src/ui/Widgets.h
 )
 
 qt_add_executable(GitDeskQt
@@ -101,6 +122,8 @@ if(WIN32)
         OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/icons/gitdesk-qt.ico"
     )
 endif()
+
+target_include_directories(GitDeskQt PRIVATE src)
 
 target_compile_definitions(GitDeskQt
     PRIVATE

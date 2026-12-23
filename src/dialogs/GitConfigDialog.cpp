@@ -1,7 +1,7 @@
-#include "GitConfigDialog.h"
+#include "dialogs/GitConfigDialog.h"
 
-#include "GitRunner.h"
-#include "Widgets.h"
+#include "git/GitRunner.h"
+#include "ui/Widgets.h"
 
 #include <QComboBox>
 #include <QDialogButtonBox>

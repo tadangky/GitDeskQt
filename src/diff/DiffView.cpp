@@ -1,6 +1,6 @@
-#include "DiffView.h"
+#include "diff/DiffView.h"
 
-#include "Theme.h"
+#include "ui/Theme.h"
 
 #include <QActionGroup>
 #include <QApplication>
@@ -202,6 +202,11 @@ private:
 };
 
 } // namespace
+
+QFont diffFont()
+{
+    return monoFont();
+}
 
 // ───────────────────────────── colours ─────────────────────────────
 

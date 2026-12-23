@@ -1,5 +1,5 @@
-#include "Hosting.h"
-#include "MainWindow.h"
+#include "hosting/Hosting.h"
+#include "mainwindow/MainWindow.h"
 
 #include <QApplication>
 #include <QFileInfo>

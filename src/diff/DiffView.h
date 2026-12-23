@@ -1,9 +1,10 @@
 #pragma once
 
-#include "ImageDiffView.h"
+#include "diff/ImageDiffView.h"
 
 #include <QAbstractScrollArea>
 #include <QColor>
+#include <QFont>
 #include <QHash>
 #include <QPlainTextEdit>
 #include <QSet>
@@ -18,6 +19,8 @@ class QToolButton;
 // Background colours shared by both diff renderers, chosen from the current palette.
 // How a diff line is shown: as-is, hidden (git's file header noise), or as a file title.
 enum class DiffLineRole : quint8 { Normal, Hidden, FileTitle };
+
+QFont diffFont(); // the fixed-width font of every code view
 
 struct DiffColors
 {

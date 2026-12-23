@@ -1,6 +1,6 @@
-#include "CloneDialog.h"
+#include "dialogs/CloneDialog.h"
 
-#include "HostingDialogs.h"
+#include "hosting/HostingDialogs.h"
 
 #include <QDialogButtonBox>
 #include <QDir>

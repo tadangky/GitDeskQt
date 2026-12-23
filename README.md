@@ -77,6 +77,8 @@ Settings, git config and HOME are redirected to a temporary folder; nothing of y
   The diff pane shows old and new line numbers and +/− counts.
   **Wrap long lines** (Options in the diff header, View menu, or Alt+Z) shows long lines in full, in both views.
 - Branches: switch, create, delete, merge, check out a remote branch; stash / pop
+- **Check out a commit**: History → right-click → Check out this commit… puts your files at that commit, without a
+  branch. Pick a branch at the top to go back; commits made meanwhile are offered a branch before you leave them
 - **Group files by folder** (folder button above the list, or View → Group files by folder): a collapsible tree
   like an IDE's, with a checkbox per folder
 - **Changelists** (like Android Studio): split your changes into named lists (right-click a file → Move to
@@ -97,6 +99,20 @@ Settings, git config and HOME are redirected to a temporary folder; nothing of y
 - **Conflicts**: while a merge, rebase, cherry-pick or revert is in progress a banner shows the state with
   Continue / Skip / Abort; a conflicted file is shown with both sides (side by side in split view) and can be
   resolved from its context menu: take my version, take the incoming version, or mark as resolved after editing
+- **Merge editor**: double-click a conflicted file (or right-click → Merge…) for three columns: your version, the
+  editable result and the incoming one. Take a side, both or neither for each conflict, or type the result; it is
+  saved and marked as resolved once every conflict is settled. For UTF-8 text files with consistent line ends
+- **Branch graph**: the list under History shows the current branch, all branches or any single one, with coloured
+  lines where branches split and merge (View → Show branch graph in History). **Filter…** limits it by author, dates
+  and folder or file
+- **File history** and **Annotate** (right-click a file in Changes or in a commit): every commit that changed the file,
+  across renames, and who last changed each line, with that commit's diff below and "Before this commit" to go further back
+- **Restore one file** as it was at, or just before, any commit (right-click a file in a commit)
+- **Change old commits** (History → right-click): edit a message, drop commits, squash, drag to reorder, or reset the
+  branch (soft / mixed / hard, with your uncommitted changes put in a stash first). Commits already pushed ask first
+- **Cherry-pick from History**: show another branch in the list, select its commits and right-click
+- **Push preview**: the commits and their changes are shown before they are pushed
+  (Repository → Show commits before pushing turns it off)
 - Light, dark or system theme (View → Theme); the Windows title bar follows the theme
 - Refreshes automatically when the window regains focus (F5 to refresh manually)
 - **GitHub / GitLab accounts** (File → Accounts…), including self-hosted GitHub Enterprise / GitLab,
@@ -121,9 +137,9 @@ File → Open app settings folder opens it. Set `GITDESK_CONFIG_DIR` to use anot
 
 - Pull / merge requests are created and reviewed in the browser; there is no in-app PR list yet.
 - Hosts without a connected account use git's own credential helper (Git Credential Manager, an SSH key, …).
-- No interactive rebase (squash / reorder / edit) and no built-in three-way merge editor.
+- Commits cannot be split, and a range that contains a merge commit cannot be reordered, edited or dropped.
 - Line picking works for modified files only (not new, deleted or renamed files) and not during a merge.
-- No syntax highlighting or image diffs.
+- No syntax highlighting.
 
 ## Security notes
 
@@ -139,16 +155,13 @@ File → Open app settings folder opens it. Set `GITDESK_CONFIG_DIR` to use anot
 
 | File | Purpose |
 |---|---|
-| `src/GitRunner.*` | Runs git asynchronously, passes pathspecs over stdin |
-| `src/GitTypes.*` | Parses `status -z`, `log` and `--name-status -z` output |
-| `src/Theme.*` | Light/dark palettes and the stylesheet |
-| `src/Icons.*` | Vector icons painted with QPainter (no image files) |
-| `src/Widgets.*` | HeaderButton, PopupList, delegates for the commit and file lists |
-| `src/DiffView.*` | Diff pane: unified view (QPlainTextEdit plus gutter) and custom-painted split view |
-| `src/CloneDialog.*` | Clone dialog |
-| `src/GitConfigDialog.*` | Global / per-repository git config editor |
-| `src/Hosting.*` | Accounts (QtKeychain), GitHub / GitLab REST calls, askpass helper |
-| `src/HostingDialogs.*` | Accounts, repository picker, publish dialogs |
-| `src/MainWindow.*` | Main window and workflows |
-| `src/MainWindowOps.cpp` | Amend / undo, tags, cherry-pick, rebase, conflicts, partial commits |
+| `src/git/` | Runs git asynchronously, parses its output, computes the branch graph |
+| `src/diff/` | Diff pane (unified and split), image previews, and the text pane used by Annotate and the merge editor |
+| `src/dialogs/` | Clone, git settings, file history, annotate and merge editor windows |
+| `src/hosting/` | Accounts (QtKeychain), GitHub / GitLab REST calls, askpass helper and their dialogs |
+| `src/ui/` | Theme and stylesheet, icons painted with QPainter, shared widgets and list delegates |
+| `src/mainwindow/` | The main window, one file per area: `MainWindow` (layout, menus), `…Repositories` (open, refresh), `…Changes`, `…Changelists`, `…Commit`, `…History`, `…Files`, `…Rewrite`, `…Branches`, `…Conflicts`, `…Remote`; `…Shared` holds common helpers |
 | `packaging/linux/` | `.desktop` file for the Linux application menu |
+
+Starting a git process costs 30–70 ms on Windows, so a refresh first reads where HEAD, the branches and the tags point,
+and runs `git log` and the ahead / behind count only when one of them has changed. F5 always reads everything.

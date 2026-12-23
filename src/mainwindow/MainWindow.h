@@ -1,8 +1,9 @@
 #pragma once
 
-#include "GitTypes.h"
-#include "Theme.h"
+#include "git/GitTypes.h"
+#include "ui/Theme.h"
 
+#include <QDate>
 #include <QElapsedTimer>
 #include <QHash>
 #include <QMainWindow>
@@ -25,6 +26,7 @@ class QPushButton;
 class QSplitter;
 class QStackedWidget;
 class QTabWidget;
+class QTimer;
 class QToolButton;
 class CommitHeader;
 class QScrollArea;
@@ -32,6 +34,7 @@ class DiffView;
 class GitRunner;
 class HeaderButton;
 class PopupList;
+struct FileWindowActions;
 struct GitResult;
 
 class MainWindow : public QMainWindow
@@ -88,8 +91,8 @@ private:
 
     // refresh
     void refresh();
+    void refreshAll();
     void applyStatus(const QByteArray &raw);
-    void applyBranches(const QByteArray &raw);
     void loadHistory();
     void applyHistory(const QByteArray &raw);
 
@@ -115,10 +118,47 @@ private:
     void onCommitFileSelected();
     void historyContextMenu(const QPoint &pos);
 
+    // the log: what it shows, and actions on its commits and files (MainWindowLog.cpp)
+    struct LogFilter
+    {
+        QString author;
+        QDate since, until;
+        QString path;
+        bool active() const { return !author.isEmpty() || since.isValid() || until.isValid() || !path.isEmpty(); }
+    };
+    bool plainLog() const; // the current branch without filters: m_commits is HEAD and its ancestors
+    void setLogScope(const QString &scope);
+    void setLogFilter(const LogFilter &filter);
+    void reloadLog();
+    void updateLogBar();
+    void showScopePopup();
+    void editLogFilter();
+    QStringList logArgs() const;
+    QByteArray logKey() const { return m_refsKey + logArgs().join(QChar(0)).toUtf8(); }
+    void onHistorySelectionChanged();
+    void applyGraph();
+    void showCommit(const QString &sha);
+    bool selectPendingCommit();
+    FileWindowActions fileActions();
+    void showFileHistory(const QString &path, const QString &rev = {});
+    void annotateFile(const QString &path, const QString &rev = {});
+    void restoreFile(const QString &path, const QString &rev);
+    void commitFilesContextMenu(const QPoint &pos);
+    void resetToCommit(const QString &sha, const QString &subject);
+    void withCommitRange(const QString &title, const QStringList &shas, std::function<void(const QStringList &range)> go);
+    void rewordCommit(const QString &sha);
+    void dropCommits(const QStringList &shas);
+    void cherryPickCommits(const QStringList &shas);
+    void reviewPush(std::function<void()> go);
+    void openMergeEditor(const QString &path);
+
     // branches
     void showBranchPopup();
     void switchBranch(const QString &name);
     void switchWithChanges(const QString &target, const QStringList &switchArgs);
+    void checkoutCommit(const QString &sha, const QString &subject);
+    void leaveDetachedHead(const QString &target, std::function<void()> go);
+    void updateBranchButton();
     void offerLeftChanges(const QString &repo, const QString &branch);
     void showStashes();
     void applyHistoryFilter();
@@ -146,7 +186,7 @@ private:
     bool chooseEditor();
     void squashCommits(const QStringList &shas);
     void reorderCommits(const QStringList &newOrder);
-    void rewriteHistory(const QString &label, int oldestIndex, const QStringList &todo);
+    void rewriteHistory(const QString &label, const QString &oldest, const QStringList &todo);
 
     // advanced operations (MainWindowOps.cpp)
     void detectOperation();
@@ -227,6 +267,10 @@ private:
     QListWidget *m_historyList = nullptr;
     QLineEdit *m_historySearch = nullptr;
     QListWidget *m_commitFiles = nullptr;
+    QToolButton *m_scopeButton = nullptr;
+    QToolButton *m_filterButton = nullptr;
+    QToolButton *m_filterClear = nullptr;
+    PopupList *m_scopePopup = nullptr;
 
     DiffView *m_diff = nullptr;
     CommitHeader *m_commitHeader = nullptr;
@@ -270,6 +314,8 @@ private:
     QList<QAction *> m_dateFormatActions; // data = format; the last one is "Custom…"
     QAction *m_actWrapDiff = nullptr;
     QAction *m_actGroupFolders = nullptr;
+    QAction *m_actGraph = nullptr;
+    QAction *m_actReviewPush = nullptr;
     QToolButton *m_groupButton = nullptr;
     QToolButton *m_commitGroupButton = nullptr;
     QLabel *m_commitFilesLabel = nullptr;
@@ -305,11 +351,21 @@ private:
     QStringList m_localBranches;
     QStringList m_remotes;
     bool m_hasHead = true;
+    QString m_headSha;
     bool m_hasUpstream = false;
     int m_ahead = 0;
     int m_behind = 0;
     QVector<CommitInfo> m_commits;
     QString m_historyKey;
+    quint64 m_historyToken = 0;
+    QByteArray m_refsKey;      // HEAD, branches and tags as of the last refresh
+    QByteArray m_trackKey;     // m_refsKey that m_ahead / m_behind belong to
+    QByteArray m_logKey;       // logKey() of the listed commits
+    QTimer *m_selectTimer = nullptr;
+    QElapsedTimer m_lastSelect;
+    QString m_logScope;        // empty = current branch, "*" = all branches, else a full ref name
+    LogFilter m_logFilter;
+    QString m_pendingCommit;   // to be selected once the list is loaded
     QString m_selectedCommit;
     SyncMode m_syncMode = SyncMode::None;
     Operation m_operation = Operation::None;

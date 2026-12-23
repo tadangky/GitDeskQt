@@ -1,4 +1,4 @@
-#include "Theme.h"
+#include "ui/Theme.h"
 
 #include <QApplication>
 #include <QEvent>
@@ -133,15 +133,16 @@ QToolButton#linkButton:hover { background: @hover@; }
 #sectionLabel { color: @muted@; font-weight: 600; }
 
 /* ── outlined text fields ── */
-QLineEdit, QPlainTextEdit, QComboBox, QSpinBox { background: @input@; border: 1px solid @outline@; border-radius: 8px;
+QLineEdit, QPlainTextEdit, QComboBox, QSpinBox, QDateEdit { background: @input@; border: 1px solid @outline@; border-radius: 8px;
     padding: 7px 10px; selection-background-color: @accent@; selection-color: @accentText@; }
 QLineEdit:hover, QPlainTextEdit:hover, QComboBox:hover { border-color: @text@; }
 QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus { border: 2px solid @accent@; padding: 6px 9px; }
 QLineEdit:disabled, QPlainTextEdit:disabled, QComboBox:disabled { border-color: @border@; color: @muted@; }
-QComboBox::drop-down { border: none; width: 24px; }
+QComboBox::drop-down, QDateEdit::drop-down { border: none; width: 24px; }
 QComboBox QAbstractItemView { background: @raised@; border: 1px solid @border@;
     selection-background-color: @selection@; selection-color: @text@; padding: 4px; }
 UnifiedDiffView { background: @window@; border: none; border-radius: 0; padding: 0; }
+CodePane, CodePane:hover, CodePane:focus { background: @window@; border: none; border-radius: 0; padding: 0; }
 #diffHeader { background: @window@; border-bottom: 1px solid @border@; }
 #diffPage { background: @window@; }
 #diffMessage { color: @muted@; font-size: 11pt; }

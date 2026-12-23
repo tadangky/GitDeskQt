@@ -33,13 +33,42 @@ struct CommitInfo
     QString email;
     QString date; // ISO 8601
     QString subject;
+    QStringList parents;
     QStringList refs; // decorations: "HEAD -> main", "tag: v1.0", "origin/main"
+};
+
+struct FileCommit
+{
+    CommitInfo commit;
+    FileChange change; // the file as this commit left it (its name may differ from today's)
+};
+
+// `git blame --porcelain`
+struct BlameCommit
+{
+    QString sha; // all zeros: not committed yet
+    QString author;
+    QDateTime date;
+    QString summary;
+    QString path;
+    QString previousSha, previousPath; // the version before this commit, if any
+    bool uncommitted() const { return !sha.isEmpty() && sha.count(QLatin1Char('0')) == sha.size(); }
+};
+struct Blame
+{
+    QVector<BlameCommit> commits;
+    QVector<int> lineCommit; // per line of the file: index into commits
+    QStringList lines;
 };
 
 namespace GitParse {
 QVector<FileChange> status(const QByteArray &raw);     // status --porcelain=v1 -z
 QVector<FileChange> nameStatus(const QByteArray &raw); // --name-status -z
-QVector<CommitInfo> log(const QByteArray &raw);        // see MainWindow::loadHistory format
+extern const char kLogFormat[];                        // --format argument whose output log() reads
+QVector<CommitInfo> log(const QByteArray &raw);
+QVector<FileCommit> fileLog(const QByteArray &raw);    // log -z --name-status with kLogFormat
+
+Blame blame(const QByteArray &raw);
 QString relativeTime(const QString &isoDate);
 QString dateTime(const QString &isoDate); // local time in the user's date format
 // The date format: a QDateTime pattern, or kSystemDateFormat for the short format of the system.

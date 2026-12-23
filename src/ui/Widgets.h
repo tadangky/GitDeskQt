@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Icons.h"
+#include "ui/Icons.h"
 
 #include <QAbstractButton>
 #include <QFrame>
@@ -30,6 +30,7 @@ public:
 
     void setIconKind(Icons::Kind k);
     void setTitle(const QString &t);
+    QString title() const { return m_title; }
     void setSubtitle(const QString &s);
     void setSubtitleOnTop(bool top) { m_subtitleOnTop = top; update(); }
     void setShowArrow(bool show) { m_showArrow = show; update(); }
@@ -85,11 +86,15 @@ private:
     QVBoxLayout *m_footer = nullptr;
 };
 
-// History list: subject on top, author · date and time below, short SHA on the right.
+struct CommitInfo;
+QListWidgetItem *makeCommitItem(const CommitInfo &c); // a row for CommitDelegate, not in a list yet
+
+// History list: subject on top, author · date and time below, short SHA on the right; the branch graph
+// (GraphRole) on the left when the history has more than one line.
 class CommitDelegate : public QStyledItemDelegate
 {
 public:
-    enum Roles { ShaRole = Qt::UserRole, AuthorRole = Qt::UserRole + 2, TimeRole, ShortShaRole, RefsRole = Qt::UserRole + 8, DateRole };
+    enum Roles { ShaRole = Qt::UserRole, AuthorRole = Qt::UserRole + 2, TimeRole, ShortShaRole, RefsRole = Qt::UserRole + 8, DateRole, GraphRole };
     using QStyledItemDelegate::QStyledItemDelegate;
     void paint(QPainter *p, const QStyleOptionViewItem &opt, const QModelIndex &idx) const override;
     QSize sizeHint(const QStyleOptionViewItem &opt, const QModelIndex &idx) const override;

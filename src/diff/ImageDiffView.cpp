@@ -1,6 +1,6 @@
-#include "ImageDiffView.h"
+#include "diff/ImageDiffView.h"
 
-#include "Theme.h"
+#include "ui/Theme.h"
 
 #include <QBuffer>
 #include <QFileInfo>

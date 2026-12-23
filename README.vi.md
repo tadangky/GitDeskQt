@@ -77,6 +77,8 @@ Cài đặt, git config và HOME được chuyển sang thư mục tạm; không
   **Wrap long lines** (nút Options trên đầu khung diff, menu View, hoặc Alt+Z) tự xuống dòng để thấy hết dòng dài,
   dùng được ở cả hai chế độ.
 - Branch: chuyển, tạo, xóa, merge, checkout branch remote; stash / pop
+- **Checkout một commit**: History → chuột phải → Check out this commit… đưa file về đúng commit đó, không nằm trên branch
+  nào. Chọn branch ở phía trên để quay lại; nếu đã commit thêm, app nhắc tạo branch trước khi rời đi
 - **Xem file theo thư mục** (nút thư mục phía trên danh sách, hoặc View → Group files by folder): cây thư mục
   thu gọn được như IDE, có checkbox cho từng thư mục
 - **Changelist** (như Android Studio): chia thay đổi thành nhiều danh sách có tên (chuột phải file → Move to
@@ -96,6 +98,18 @@ Cài đặt, git config và HOME được chuyển sang thư mục tạm; không
 - **Conflict**: khi đang merge, rebase, cherry-pick hoặc revert, một banner hiện trạng thái với các nút
   Continue / Skip / Abort; file bị conflict hiển thị cả hai phía (song song ở chế độ split) và giải quyết bằng
   menu chuột phải: lấy bản của tôi, lấy bản đến, hoặc đánh dấu đã xử lý sau khi tự sửa
+- **Merge editor**: nhấp đúp vào file xung đột (hoặc chuột phải → Merge…) để mở ba cột: bản của bạn, kết quả (sửa
+  được) và bản đang nhập vào. Với từng xung đột, chọn một bên, cả hai, không bên nào hoặc tự gõ; khi đã xử lý hết thì
+  lưu và đánh dấu đã giải quyết. Dùng cho file văn bản UTF-8 có kiểu xuống dòng đồng nhất
+- **Đồ thị nhánh**: danh sách trong History hiển thị nhánh hiện tại, tất cả nhánh hoặc một nhánh bất kỳ, có đường màu
+  ở chỗ rẽ và gộp nhánh (View → Show branch graph in History). **Filter…** lọc theo tác giả, ngày, thư mục hoặc file
+- **File history** và **Annotate** (chuột phải vào file trong Changes hoặc trong một commit): mọi commit đã sửa file, kể
+  cả khi file đổi tên, và ai sửa từng dòng lần cuối; diff của commit đó hiện bên dưới, "Before this commit" để lùi tiếp
+- **Lấy lại một file** như tại commit bất kỳ, hoặc ngay trước commit đó (chuột phải vào file trong commit)
+- **Sửa commit cũ** (History → chuột phải): sửa message, bỏ commit, squash, kéo để đổi thứ tự, hoặc reset nhánh
+  (soft / mixed / hard, thay đổi chưa commit được cất vào stash trước). Commit đã push thì hỏi lại trước
+- **Cherry-pick từ History**: hiển thị nhánh khác trong danh sách, chọn commit rồi chuột phải
+- **Xem trước khi push**: hiện các commit và thay đổi sắp được push (tắt ở Repository → Show commits before pushing)
 - Theme Sáng / Tối / Theo hệ thống (View → Theme), thanh tiêu đề Windows đổi màu theo
 - **Tài khoản GitHub / GitLab** (File → Accounts…), kể cả GitHub Enterprise / GitLab tự host, kết nối bằng
   personal access token. Token chỉ được lưu trong kho mật khẩu của hệ điều hành (Windows Credential Manager,
@@ -119,9 +133,9 @@ File → Open app settings folder mở thư mục này. Đặt biến môi trư�
 
 - Pull / merge request được tạo và review trên trình duyệt; chưa có danh sách PR trong app.
 - Host chưa kết nối tài khoản thì dùng credential helper của git (Git Credential Manager, SSH key…).
-- Chưa có interactive rebase (squash / đổi thứ tự / sửa commit) và chưa có trình merge ba chiều dựng sẵn.
+- Chưa tách được một commit; đoạn có merge commit thì không đổi thứ tự, sửa hoặc bỏ commit được.
 - Chọn từng dòng chỉ dùng cho file bị sửa (không áp dụng cho file mới, file bị xóa, file đổi tên) và không dùng khi đang merge.
-- Chưa có tô màu cú pháp và diff ảnh.
+- Chưa có tô màu cú pháp.
 
 ## Ghi chú bảo mật
 
@@ -137,16 +151,13 @@ File → Open app settings folder mở thư mục này. Đặt biến môi trư�
 
 | File | Vai trò |
 |---|---|
-| `src/GitRunner.*` | Chạy git bất đồng bộ, truyền pathspec qua stdin |
-| `src/GitTypes.*` | Parse output `status -z`, `log`, `--name-status -z` |
-| `src/Theme.*` | Bảng màu sáng/tối + stylesheet |
-| `src/Icons.*` | Icon vector vẽ bằng QPainter (không cần file ảnh) |
-| `src/Widgets.*` | HeaderButton, PopupList, delegate cho danh sách commit / file |
-| `src/DiffView.*` | Khung diff: chế độ unified (QPlainTextEdit + cột số dòng) và split (tự vẽ) |
-| `src/CloneDialog.*` | Hộp thoại clone |
-| `src/GitConfigDialog.*` | Chỉnh git config cho cả máy / từng repo |
-| `src/Hosting.*` | Tài khoản (QtKeychain), gọi API GitHub / GitLab, askpass |
-| `src/HostingDialogs.*` | Hộp thoại tài khoản, chọn repo, publish |
-| `src/MainWindow.*` | Giao diện chính và luồng thao tác |
-| `src/MainWindowOps.cpp` | Amend / undo, tag, cherry-pick, rebase, conflict, commit từng dòng |
+| `src/git/` | Chạy git bất đồng bộ, parse output, tính đồ thị nhánh |
+| `src/diff/` | Khung diff (unified và split), xem ảnh, khung văn bản dùng cho Annotate và merge editor |
+| `src/dialogs/` | Cửa sổ clone, git settings, lịch sử file, annotate, merge editor |
+| `src/hosting/` | Tài khoản (QtKeychain), gọi API GitHub / GitLab, askpass và các hộp thoại liên quan |
+| `src/ui/` | Theme và stylesheet, icon vẽ bằng QPainter, widget và delegate dùng chung |
+| `src/mainwindow/` | Cửa sổ chính, mỗi file một mảng: `MainWindow` (bố cục, menu), `…Repositories` (mở, làm mới), `…Changes`, `…Changelists`, `…Commit`, `…History`, `…Files`, `…Rewrite`, `…Branches`, `…Conflicts`, `…Remote`; `…Shared` chứa hàm dùng chung |
 | `packaging/linux/` | File `.desktop` cho menu ứng dụng Linux |
+
+Mỗi tiến trình git tốn 30–70 ms trên Windows, nên khi làm mới, app đọc vị trí của HEAD, các nhánh và tag trước, và chỉ
+chạy `git log` cùng phép đếm ahead / behind khi có thứ thay đổi. F5 luôn đọc lại toàn bộ.
