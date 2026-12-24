@@ -131,6 +131,8 @@ Settings, git config and HOME are redirected to a temporary folder; nothing of y
   clone / fetch / pull / push over HTTPS to that host. With an account you can pick a repository to clone,
   publish a local repository (creates it on the server, adds `origin`, pushes), open the repository in the
   browser (Ctrl+Shift+G) and start a pull / merge request for the current branch (Ctrl+R).
+- **Name and email for commits**: when git has none for a repository, the app offers those of another listed repository on
+  the same server, or those of your GitHub / GitLab account, saves them for that repository only and finishes the commit
 - Git settings editor for the whole computer (File → Git settings for this computer…, Ctrl+,) and per repository
   (Repository → Repository git settings…): name/email, line endings, pull strategy, plus any other key
 

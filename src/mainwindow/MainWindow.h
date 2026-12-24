@@ -57,11 +57,13 @@ protected:
     void reloadRepoList();
     void storeRepoList();
     void changeEvent(QEvent *e) override;
+    void resizeEvent(QResizeEvent *e) override;
     void showEvent(QShowEvent *e) override;
 
 private:
     friend class OperationsTest; // tests/tst_operations.cpp drives the window directly
     void applyTitleBarTheme();
+    void restoreLostFrame();
     enum class SyncMode { None, AddRemote, Publish, Pull, Push, Fetch };
     enum class Operation { None, Merge, Rebase, CherryPick, Revert };
     enum class ConflictResolution { Ours, Theirs, MarkResolved };
@@ -239,8 +241,12 @@ private:
 
     void runOp(const QString &label, const QString &workDir, const QStringList &args,
                std::function<void()> onSuccess = {});
-    void showError(const QString &title, const QString &text);
-    void editGitConfig(bool global);
+    // `retry` runs again what failed, once a missing name and email have been filled in.
+    void showError(const QString &title, const QString &text, std::function<void()> retry = {});
+    // git has no name and email for commits: offers the ones known from elsewhere.
+    void askForIdentity(const QString &title, std::function<void()> retry);
+    void findIdentity(std::function<void(QString name, QString email, QString source)> cb);
+    bool editGitConfig(bool global);
     void publishToHosting();
     // Runs `then` once accounts are known: with none connected, sign-ins saved by git are looked up first.
     void withAccounts(std::function<void()> then);
@@ -366,6 +372,8 @@ private:
     QStringList m_localBranches;
     QStringList m_remotes;
     bool m_findingAccounts = false;
+    bool m_findingIdentity = false;
+    QTimer *m_frameCheck = nullptr;
     bool m_hasHead = true;
     QString m_headSha;
     bool m_hasUpstream = false;

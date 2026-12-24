@@ -7,6 +7,7 @@
 
 class QNetworkAccessManager;
 class QNetworkReply;
+class QJsonObject;
 
 // A GitHub / GitLab account. Its token is either a personal access token typed into the app (kept in the
 // OS credential store through QtKeychain) or the sign-in git has already saved (fromGit). The latter is
@@ -97,6 +98,8 @@ public:
     // Checks a token and returns the account it belongs to.
     void verify(Account::Kind kind, const QString &host, const QString &token,
                 std::function<void(Account, QString)> cb);
+    // Name and email the server knows the user by, for use in commits. Either may be empty.
+    void commitIdentity(const Account &account, std::function<void(QString name, QString email)> cb);
     void listRepos(const Account &account, std::function<void(QList<HostedRepo>, QString)> cb);
     void createRepo(const Account &account, const QString &name, const QString &description, bool isPrivate,
                     std::function<void(HostedRepo, QString)> cb);
@@ -115,6 +118,8 @@ namespace Hosting {
 Account::Kind guessKind(const QString &host);
 QString repoWebUrl(const RemoteUrl &remote);
 QString newPullRequestUrl(const RemoteUrl &remote, const QString &branch);
+// The email for commits from the server's answer to "who am I": only an address that is public or meant for commits.
+QString commitEmail(const Account &account, const QJsonObject &user);
 QString tokenPageUrl(Account::Kind kind, const QString &host);
 
 // Entry point when git runs this executable as GIT_ASKPASS. Returns the process exit code.

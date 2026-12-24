@@ -4,15 +4,20 @@
 
 #include "diff/DiffView.h"
 #include "git/GitRunner.h"
+#include "hosting/Hosting.h"
 #include "mainwindow/MainWindowShared.h"
 
+#include <QApplication>
 #include <QCheckBox>
 #include <QLabel>
 #include <QLineEdit>
+#include <QFileInfo>
 #include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QPushButton>
 #include <QSet>
+#include <QSettings>
 #include <QTabWidget>
 #include <QTemporaryFile>
 #include <QToolButton>
@@ -135,7 +140,7 @@ void MainWindow::commit()
         // Amend with no checked files: only the message changes (--only with no paths).
         m_git->run(repo, commitBase + QStringList{QStringLiteral("--only")}, [this, finish, msgFile](const GitResult &r) {
             if (!r.ok())
-                showError(tr("Commit failed"), r.errorText());
+                showError(tr("Commit failed"), r.errorText(), [this] { commit(); });
             finish(r.ok());
         });
         return;
@@ -144,7 +149,7 @@ void MainWindow::commit()
         // Fallback used during a merge, where partial commits are not allowed.
         m_git->run(repo, commitBase, [this, finish, msgFile](const GitResult &r) {
             if (!r.ok())
-                showError(tr("Commit failed"), r.errorText());
+                showError(tr("Commit failed"), r.errorText(), [this] { commit(); });
             finish(r.ok());
         });
     };
@@ -164,7 +169,7 @@ void MainWindow::commit()
                            return;
                        }
                        if (!r2.ok())
-                           showError(tr("Commit failed"), r2.errorText());
+                           showError(tr("Commit failed"), r2.errorText(), [this] { commit(); });
                        finish(r2.ok());
                    }, nulJoin(commitPaths));
                },
@@ -263,7 +268,7 @@ void MainWindow::commitPartial(std::shared_ptr<QTemporaryFile> msgFile, bool ame
         auto next = weakNext.lock();
         m_git->run(repo, step.args, [this, step, next, finish](const GitResult &r) {
             if (!r.ok()) {
-                showError(step.label, r.errorText());
+                showError(step.label, r.errorText(), [this] { commit(); });
                 finish(false);
                 return;
             }
@@ -362,4 +367,148 @@ void MainWindow::undoLastCommit()
                                              });
                               });
                });
+}
+
+// ───────────────────────────── name and email for commits ─────────────────────────────
+
+namespace {
+
+struct RepoIdentity
+{
+    QString name, email;
+    QMap<QString, QString> hosts; // by remote name
+};
+
+void readRepoIdentity(GitRunner *git, const QString &repo, std::function<void(RepoIdentity)> cb)
+{
+    git->run(repo, {QStringLiteral("config"), QStringLiteral("--null"), QStringLiteral("--get-regexp"),
+                    QStringLiteral("^(user\\.(name|email)|remote\\..*\\.url)$")},
+             [cb](const GitResult &r) {
+                 RepoIdentity id;
+                 for (const QByteArray &entry : r.out.split('\0')) { // key\nvalue
+                     const QString text = QString::fromUtf8(entry);
+                     const QString key = text.section(QLatin1Char('\n'), 0, 0), value = text.section(QLatin1Char('\n'), 1);
+                     if (key == QLatin1String("user.name"))
+                         id.name = value;
+                     else if (key == QLatin1String("user.email"))
+                         id.email = value;
+                     else if (key.startsWith(QLatin1String("remote.")))
+                         id.hosts.insert(key.mid(7, key.size() - 11), RemoteUrl::parse(value).host);
+                 }
+                 cb(id);
+             });
+}
+
+// Looks through `repos` for one with a remote on `host` and its own name and email.
+void findInRepos(GitRunner *git, QStringList repos, const QString &host, std::function<void(RepoIdentity, QString)> cb)
+{
+    if (repos.isEmpty()) {
+        cb({}, {});
+        return;
+    }
+    const QString repo = repos.takeFirst();
+    if (!QFileInfo::exists(repo)) {
+        findInRepos(git, repos, host, cb);
+        return;
+    }
+    readRepoIdentity(git, repo, [=](const RepoIdentity &id) {
+        if (!id.name.isEmpty() && !id.email.isEmpty() && id.hosts.values().contains(host))
+            cb(id, repo);
+        else
+            findInRepos(git, repos, host, cb);
+    });
+}
+
+} // namespace
+
+void MainWindow::findIdentity(std::function<void(QString, QString, QString)> cb)
+{
+    const QString repo = m_repo, remote = remoteName();
+    readRepoIdentity(m_git, repo, [this, repo, remote, cb](const RepoIdentity &own) {
+        const QString host = own.hosts.value(remote);
+        if (host.isEmpty()) { // nothing tells which of the user's identities belongs here
+            cb({}, {}, {});
+            return;
+        }
+        QStringList others = m_repos;
+        others.removeAll(repo);
+        findInRepos(m_git, others, host, [this, host, cb](const RepoIdentity &id, const QString &from) {
+            if (!from.isEmpty()) {
+                cb(id.name, id.email, tr("As in your repository %1.").arg(QFileInfo(from).fileName()));
+                return;
+            }
+            QPointer<MainWindow> self(this);
+            AccountStore::instance().discover([self, host, cb](const QString &) {
+                if (!self)
+                    return;
+                const Account *found = AccountStore::instance().forHost(host);
+                if (!found) {
+                    cb({}, {}, {});
+                    return;
+                }
+                const Account account = *found;
+                HostingApi::instance().commitIdentity(account, [self, account, cb](const QString &name, const QString &email) {
+                    if (self)
+                        cb(name, email, tr("From your account %1.").arg(account.displayName()));
+                });
+            });
+        });
+    });
+}
+
+void MainWindow::askForIdentity(const QString &title, std::function<void()> retry)
+{
+    if (m_findingIdentity)
+        return;
+    m_findingIdentity = true;
+    m_statusLabel->setText(tr("Looking for your name and email…"));
+    const QString repo = m_repo;
+    findIdentity([this, repo, title, retry](const QString &name, const QString &email, const QString &source) {
+        m_findingIdentity = false;
+        m_statusLabel->clear();
+        if (repo != m_repo)
+            return; // another repository was opened meanwhile
+        const bool known = !name.isEmpty() && !email.isEmpty();
+        QMessageBox box(QMessageBox::Question, tr("Name and email for commits"), QString(), QMessageBox::NoButton, this);
+        box.setTextFormat(Qt::PlainText);
+        if (known) {
+            box.setText(tr("Git needs a name and email to put in the commits of this repository.\n\nUse these?\n\n%1\n%2\n\n%3")
+                            .arg(name, email, source));
+            box.addButton(QMessageBox::Yes)->setText(tr("Use these"));
+            box.addButton(QMessageBox::No)->setText(tr("Enter others…"));
+            box.setDefaultButton(QMessageBox::Yes);
+        } else {
+            box.setText(tr("Git needs a name and email to put in your commits. They are not part of the sign-in to the "
+                           "server.\n\nSet them now?"));
+            box.addButton(QMessageBox::No)->setText(tr("Set them…"));
+            box.setDefaultButton(QMessageBox::No);
+        }
+        box.addButton(QMessageBox::Cancel);
+        box.setEscapeButton(QMessageBox::Cancel);
+        const int answer = box.exec();
+        if (answer == QMessageBox::No) {
+            // With an identity known for this server, others are meant for this repository; otherwise for all.
+            if (editGitConfig(!known) && retry && repo == m_repo)
+                retry();
+            return;
+        }
+        if (answer != QMessageBox::Yes)
+            return;
+        auto set = [this, repo, title](const QString &key, const QString &value, std::function<void()> next) {
+            m_git->run(repo, {QStringLiteral("config"), QStringLiteral("--local"), QStringLiteral("--"), key, value},
+                       [this, title, next](const GitResult &r) {
+                           if (r.ok())
+                               next();
+                           else
+                               showError(title, r.errorText());
+                       });
+        };
+        set(QStringLiteral("user.name"), name, [this, set, email, repo, retry] {
+            set(QStringLiteral("user.email"), email, [this, repo, retry] {
+                m_statusLabel->setText(tr("Name and email saved for this repository."));
+                if (retry && repo == m_repo)
+                    retry();
+            });
+        });
+    });
 }

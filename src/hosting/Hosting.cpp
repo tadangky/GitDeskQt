@@ -512,6 +512,21 @@ void HostingApi::verify(Account::Kind kind, const QString &host, const QString &
            });
 }
 
+void HostingApi::commitIdentity(const Account &account, std::function<void(QString, QString)> cb)
+{
+    AccountStore::instance().token(account, [this, account, cb](const QString &token, const QString &err) {
+        if (!err.isEmpty()) {
+            cb({}, {});
+            return;
+        }
+        onJson(request(QStringLiteral("GET"), account.apiBase() + QStringLiteral("/user"), token), this,
+               [account, cb](const QJsonDocument &doc, const QString &) { // an error leaves the document empty
+                   const QString name = doc.object().value(QStringLiteral("name")).toString().trimmed();
+                   cb(name.isEmpty() ? account.login : name, Hosting::commitEmail(account, doc.object()));
+               });
+    });
+}
+
 void HostingApi::listRepos(const Account &account, std::function<void(QList<HostedRepo>, QString)> cb)
 {
     AccountStore::instance().token(account, [this, account, cb](const QString &token, const QString &err) {
@@ -628,6 +643,17 @@ QString newPullRequestUrl(const RemoteUrl &remote, const QString &branch)
         u.setQuery(QStringLiteral("expand=1"));
     }
     return u.toString();
+}
+
+QString commitEmail(const Account &account, const QJsonObject &user)
+{
+    if (account.kind == Account::GitLab)
+        return user.value(QStringLiteral("commit_email")).toString();
+    const QString email = user.value(QStringLiteral("email")).toString(); // only filled in when it is public
+    const qint64 id = user.value(QStringLiteral("id")).toInteger();
+    if (!email.isEmpty() || id <= 0 || account.host != QLatin1String("github.com"))
+        return email;
+    return QStringLiteral("%1+%2@users.noreply.github.com").arg(id).arg(account.login);
 }
 
 QString tokenPageUrl(Account::Kind kind, const QString &host)

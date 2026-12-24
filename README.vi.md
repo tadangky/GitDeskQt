@@ -125,6 +125,8 @@ Cài đặt, git config và HOME được chuyển sang thư mục tạm; không
   Secret Service / KWallet, macOS Keychain) qua QtKeychain và được dùng cho clone / fetch / pull / push qua HTTPS
   tới host đó. Có tài khoản thì chọn được repo để clone, publish repo local (tạo repo trên server, thêm `origin`,
   push), mở repo trên trình duyệt (Ctrl+Shift+G) và tạo pull / merge request cho branch hiện tại (Ctrl+R).
+- **Tên và email cho commit**: khi repo chưa có, app gợi ý tên/email của một repo khác trong danh sách trên cùng server,
+  hoặc của tài khoản GitHub / GitLab; bấm đồng ý thì lưu cho riêng repo đó rồi commit tiếp
 - Chỉnh git config cho cả máy (File → Git settings for this computer…, Ctrl+,) và cho từng repo
   (Repository → Repository git settings…): tên/email, line ending, kiểu pull và mọi key khác
 - Tự refresh khi cửa sổ được focus lại hoặc khi đổi tab (F5 để refresh tay)

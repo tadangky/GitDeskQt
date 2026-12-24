@@ -26,6 +26,7 @@
 #include "ui/Widgets.h"
 
 #include <QAbstractButton>
+#include <QAbstractNativeEventFilter>
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
@@ -33,6 +34,7 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QJsonObject>
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
@@ -154,6 +156,8 @@ private slots:
     void patchOfCommits();
     void patchParsing();
     void signInSavedByGit();
+    void missingNameAndEmail();
+    void lostWindowFrameComesBack();
     void noClippedTextInDialogs();
 
 private:
@@ -2928,7 +2932,7 @@ public:
                 if (!request.contains("\r\n\r\n"))
                     return;
                 const bool ok = request.toLower().contains("authorization: bearer fake-1\r\n");
-                const QByteArray body = ok ? "{\"username\":\"tester\",\"name\":\"Test\"}" : "{}";
+                const QByteArray body = ok ? "{\"username\":\"tester\",\"name\":\"Test\",\"commit_email\":\"tester@example.test\"}" : "{}";
                 s->write((ok ? "HTTP/1.1 200 OK" : "HTTP/1.1 401 Unauthorized") + QByteArray("\r\nConnection: close\r\nContent-Length: ")
                          + QByteArray::number(body.size()) + "\r\n\r\n" + body);
                 s->disconnectFromHost();
@@ -3033,6 +3037,121 @@ void OperationsTest::signInSavedByGit()
     dlg.accept();
     QTRY_COMPARE_WITH_TIMEOUT(dlg.result(), int(QDialog::Accepted), 30000);
     QCOMPARE(store.accounts().size(), 1);
+}
+
+// Committing without user.name / user.email: known ones are offered and the commit goes on.
+void OperationsTest::missingNameAndEmail()
+{
+    const QString config = m_tmp.path() + QStringLiteral("/gitconfig");
+    const QByteArray before = read(m_tmp.path(), QStringLiteral("gitconfig"));
+    const QByteArray noIdentity = "[user]\n\tuseConfigOnly = true\n[core]\n\tautocrlf = false\n"
+                                  "[credential \"https://gitlab.example.test\"]\n"
+                                  "\thelper = \"!f() { echo username=oauth2; echo password=fake-1; }; f\"\n";
+    FakeHosting net;
+    HostingApi::instance().setNetwork(&net);
+    AccountStore &store = AccountStore::instance();
+    const auto restore = qScopeGuard([&] {
+        for (const Account &a : store.accounts())
+            store.remove(a);
+        QSettings().remove(QStringLiteral("accountsRemovedHosts"));
+        HostingApi::instance().setNetwork(new QNetworkAccessManager(&HostingApi::instance()));
+        write(m_tmp.path(), QStringLiteral("gitconfig"), before);
+    });
+    QSettings().remove(QStringLiteral("accountsRemovedHosts"));
+    write(m_tmp.path(), QStringLiteral("gitconfig"), noIdentity);
+    const QString url = QStringLiteral("https://gitlab.example.test/a/b.git");
+    for (const QString &dir : {m_repo, m_peer})
+        git(dir, {QStringLiteral("remote"), QStringLiteral("set-url"), QStringLiteral("origin"), url});
+    git(m_peer, {QStringLiteral("config"), QStringLiteral("user.name"), QStringLiteral("Peer Name")});
+    git(m_peer, {QStringLiteral("config"), QStringLiteral("user.email"), QStringLiteral("peer@example.test")});
+    m_w->m_repos = {m_repo, m_peer};
+    QSettings().setValue(QStringLiteral("repositories"), m_w->m_repos);
+
+    auto author = [this] { return git(m_repo, {QStringLiteral("log"), QStringLiteral("-1"), QStringLiteral("--format=%s|%an|%ae")}); };
+    auto commitNow = [this](const QByteArray &text, const QString &subject) {
+        m_w->m_tabs->setCurrentIndex(0);
+        write(m_repo, QStringLiteral("a.txt"), text);
+        QVERIFY(waitChanges(1));
+        setSummary(subject);
+        m_w->commit();
+    };
+
+    // 1. Another repository on the same server has them.
+    expect(QStringLiteral("identity of the other repository"), clickMessageBox(QMessageBox::Yes));
+    commitNow("first\n", QStringLiteral("First"));
+    QTRY_COMPARE_WITH_TIMEOUT(author(), QStringLiteral("First|Peer Name|peer@example.test"), 30000);
+    QVERIFY(waitIdle());
+    QVERIFY(net.urls.isEmpty()); // no need to ask the server
+    QCOMPARE(git(m_repo, {QStringLiteral("config"), QStringLiteral("--local"), QStringLiteral("user.email")}), QStringLiteral("peer@example.test"));
+    QCOMPARE(read(m_tmp.path(), QStringLiteral("gitconfig")), noIdentity); // the computer-wide settings are untouched
+
+    // 2. Only the account knows them.
+    for (const QString &dir : {m_repo, m_peer})
+        git(dir, {QStringLiteral("config"), QStringLiteral("--remove-section"), QStringLiteral("user")});
+    expect(QStringLiteral("identity of the account"), clickMessageBox(QMessageBox::Yes));
+    commitNow("second\n", QStringLiteral("Second"));
+    QTRY_COMPARE_WITH_TIMEOUT(author(), QStringLiteral("Second|Test|tester@example.test"), 30000);
+    QVERIFY(waitIdle());
+
+    // 3. Cancelling commits nothing and keeps the message.
+    git(m_repo, {QStringLiteral("config"), QStringLiteral("--remove-section"), QStringLiteral("user")});
+    expect(QStringLiteral("cancelled"), clickMessageBox(QMessageBox::Cancel));
+    commitNow("third\n", QStringLiteral("Third"));
+    QTRY_VERIFY_WITH_TIMEOUT(m_expected.isEmpty(), 30000);
+    QVERIFY(waitIdle());
+    QVERIFY(author().startsWith(QStringLiteral("Second|")));
+    QCOMPARE(m_w->m_summary->text(), QStringLiteral("Third"));
+
+    // GitHub: the public address, else the private one meant for commits.
+    Account gh;
+    gh.host = QStringLiteral("github.com");
+    gh.login = QStringLiteral("tester");
+    QCOMPARE(Hosting::commitEmail(gh, QJsonObject{{QStringLiteral("id"), 42}}), QStringLiteral("42+tester@users.noreply.github.com"));
+    QCOMPARE(Hosting::commitEmail(gh, QJsonObject{{QStringLiteral("id"), 42}, {QStringLiteral("email"), QStringLiteral("t@example.test")}}),
+             QStringLiteral("t@example.test"));
+}
+
+#ifdef Q_OS_WIN
+// Answers "no frame" when Windows asks for the size of the window's frame.
+class NoFrame : public QAbstractNativeEventFilter
+{
+public:
+    bool nativeEventFilter(const QByteArray &, void *message, qintptr *result) override
+    {
+        const MSG *msg = static_cast<MSG *>(message);
+        if (msg->message != WM_NCCALCSIZE || !msg->wParam)
+            return false;
+        *result = 0;
+        return true;
+    }
+};
+#endif
+
+// The title bar with the close button disappeared and stayed away.
+void OperationsTest::lostWindowFrameComesBack()
+{
+#ifdef Q_OS_WIN
+    if (QGuiApplication::platformName() != QLatin1String("windows"))
+        QSKIP("needs real windows (QT_QPA_PLATFORM=windows)");
+    const HWND hwnd = reinterpret_cast<HWND>(m_w->winId());
+    auto frameHeight = [hwnd] {
+        RECT window, client;
+        GetWindowRect(hwnd, &window);
+        GetClientRect(hwnd, &client);
+        return int(window.bottom - window.top - client.bottom);
+    };
+    QTest::qWait(400); // the check that follows showing the window is over
+    const int before = frameHeight();
+    QVERIFY(before > 0);
+    NoFrame filter;
+    qApp->installNativeEventFilter(&filter);
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    qApp->removeNativeEventFilter(&filter);
+    QCOMPARE(frameHeight(), 0);
+    QTRY_COMPARE_WITH_TIMEOUT(frameHeight(), before, 5000);
+#else
+    QSKIP("Windows only");
+#endif
 }
 
 void OperationsTest::noClippedTextInDialogs()

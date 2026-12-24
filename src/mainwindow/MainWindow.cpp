@@ -100,6 +100,11 @@ MainWindow::MainWindow(const QString &initialRepo, bool restoreLast, QWidget *pa
     connect(&AccountStore::instance(), &AccountStore::changed, this,
             [] { GitRunner::setCredentialHosts(AccountStore::instance().tokenHosts()); });
 
+    m_frameCheck = new QTimer(this);
+    m_frameCheck->setSingleShot(true);
+    m_frameCheck->setInterval(200); // after the window has settled
+    connect(m_frameCheck, &QTimer::timeout, this, &MainWindow::restoreLostFrame);
+
     setupActions();
     setupMenus();
     setupUi();
@@ -919,6 +924,30 @@ void MainWindow::showEvent(QShowEvent *e)
 {
     QMainWindow::showEvent(e);
     applyTitleBarTheme();
+    m_frameCheck->start();
+}
+
+void MainWindow::resizeEvent(QResizeEvent *e)
+{
+    QMainWindow::resizeEvent(e);
+    m_frameCheck->start(); // losing the frame enlarges the content, which ends up here
+}
+
+// Windows sometimes ends up with an empty frame for the window: the title bar with its minimize, maximize and
+// close buttons is gone and the content covers its place, until something makes Windows work out the frame
+// again. Seen on Windows 10 with Qt 6.12; what sets it off is not known.
+void MainWindow::restoreLostFrame()
+{
+#ifdef Q_OS_WIN
+    if (!isVisible() || isMinimized() || isFullScreen() || QGuiApplication::platformName() != QLatin1String("windows"))
+        return;
+    const HWND hwnd = reinterpret_cast<HWND>(winId());
+    RECT window, client;
+    if (IsIconic(hwnd) || (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CAPTION) != WS_CAPTION || !GetWindowRect(hwnd, &window)
+        || !GetClientRect(hwnd, &client) || client.bottom < window.bottom - window.top)
+        return;
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+#endif
 }
 
 void MainWindow::applyTitleBarTheme()
@@ -1033,6 +1062,8 @@ void MainWindow::closeEvent(QCloseEvent *e)
 
 void MainWindow::changeEvent(QEvent *e)
 {
+    if (e->type() == QEvent::ActivationChange || e->type() == QEvent::WindowStateChange)
+        m_frameCheck->start();
     // Like other desktop git clients: refresh when the window regains focus.
     if (e->type() == QEvent::ActivationChange && isActiveWindow() && !m_repo.isEmpty()) {
         const qint64 since = m_lastRefresh.isValid() ? m_lastRefresh.elapsed() : 1500;
@@ -1088,14 +1119,10 @@ void MainWindow::runOp(const QString &label, const QString &workDir, const QStri
     }, {}, true);
 }
 
-void MainWindow::showError(const QString &title, const QString &text)
+void MainWindow::showError(const QString &title, const QString &text, std::function<void()> retry)
 {
     if (text.contains(QLatin1String("Please tell me who you are")) || text.contains(QLatin1String("empty ident name"))) {
-        if (QMessageBox::question(this, title,
-                                  tr("Git does not know your name and email yet, so it cannot create commits.\n\n"
-                                     "Set them now?"))
-            == QMessageBox::Yes)
-            editGitConfig(true);
+        askForIdentity(title, std::move(retry));
         return;
     }
     QMessageBox box(QMessageBox::Warning, title, QString(), QMessageBox::Ok, this);
@@ -1103,11 +1130,13 @@ void MainWindow::showError(const QString &title, const QString &text)
     box.exec();
 }
 
-void MainWindow::editGitConfig(bool global)
+bool MainWindow::editGitConfig(bool global)
 {
     if (!global && m_repo.isEmpty())
-        return;
+        return false;
     GitConfigDialog dlg(m_git, global ? GitConfigDialog::Scope::Global : GitConfigDialog::Scope::Local, m_repo, this);
-    if (dlg.exec() == QDialog::Accepted)
-        refresh();
+    if (dlg.exec() != QDialog::Accepted)
+        return false;
+    refresh();
+    return true;
 }
