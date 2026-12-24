@@ -1,15 +1,21 @@
 #include "hosting/Hosting.h"
 
+#include "git/GitRunner.h"
+
 #include <QCoreApplication>
 #include <QEventLoop>
+#include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPointer>
+#include <QProcess>
 #include <QRegularExpression>
 #include <QSettings>
+#include <QTimer>
 #include <QUrl>
 #include <QUrlQuery>
 
@@ -21,6 +27,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <memory>
+#include <utility>
 
 #ifdef Q_OS_WIN
 #  ifndef NOMINMAX
@@ -97,6 +105,51 @@ RemoteUrl RemoteUrl::parse(const QString &raw)
     return r;
 }
 
+// ───────────────────────────── git's saved sign-ins ─────────────────────────────
+
+struct GitSignIn
+{
+    QString user;
+    QString token;
+};
+
+// Asks git's credential helpers for the sign-in they have for a host. Never opens a login window or prompt.
+// An empty token means there is none.
+static void readGitSignIn(const QString &host, const QString &user, std::function<void(GitSignIn)> cb)
+{
+    // The answer is written line by line: a line break in a value would add a field of its own.
+    static const QRegularExpression hostRe(QStringLiteral("\\A[A-Za-z0-9.-]+\\z"));
+    if (!hostRe.match(host).hasMatch() || user.contains(QLatin1Char('\n')) || user.contains(QChar(0))) {
+        cb({});
+        return;
+    }
+    static QPointer<GitRunner> git;
+    if (!git)
+        git = new GitRunner(qApp);
+    QByteArray query = "protocol=https\nhost=" + host.toUtf8() + '\n';
+    if (!user.isEmpty())
+        query += "username=" + user.toUtf8() + '\n';
+    query += '\n';
+    const QHash<QString, QString> env{{QStringLiteral("GCM_INTERACTIVE"), QStringLiteral("never")},
+                                      {QStringLiteral("GIT_ASKPASS"), QString()}}; // empty: no fallback prompt
+    QPointer<QProcess> process = git->run(
+        QString(), {QStringLiteral("-c"), QStringLiteral("core.askPass="), QStringLiteral("credential"), QStringLiteral("fill")},
+        [cb](const GitResult &r) {
+            GitSignIn s;
+            if (r.ok())
+                for (const QByteArray &raw : r.out.split('\n')) {
+                    const QString line = QString::fromUtf8(raw.endsWith('\r') ? raw.chopped(1) : raw);
+                    if (line.startsWith(QLatin1String("username=")))
+                        s.user = line.mid(9);
+                    else if (line.startsWith(QLatin1String("password=")))
+                        s.token = line.mid(9);
+                }
+            cb(s);
+        },
+        query, false, env, true);
+    QTimer::singleShot(20000, git, [process] { GitRunner::cancel(process); });
+}
+
 // ───────────────────────────── AccountStore ─────────────────────────────
 
 AccountStore &AccountStore::instance()
@@ -122,6 +175,8 @@ void AccountStore::load()
         a.host = s.value(QStringLiteral("host")).toString();
         a.login = s.value(QStringLiteral("login")).toString();
         a.name = s.value(QStringLiteral("name")).toString();
+        a.fromGit = s.value(QStringLiteral("fromGit")).toBool();
+        a.gitUser = s.value(QStringLiteral("gitUser")).toString();
         if (!a.host.isEmpty() && !a.login.isEmpty())
             m_accounts.append(a);
     }
@@ -140,6 +195,10 @@ void AccountStore::save() const
         s.setValue(QStringLiteral("host"), a.host);
         s.setValue(QStringLiteral("login"), a.login);
         s.setValue(QStringLiteral("name"), a.name);
+        if (a.fromGit) {
+            s.setValue(QStringLiteral("fromGit"), true);
+            s.setValue(QStringLiteral("gitUser"), a.gitUser);
+        }
     }
     s.endArray();
 }
@@ -152,30 +211,103 @@ const Account *AccountStore::forHost(const QString &host) const
     return nullptr;
 }
 
-QStringList AccountStore::hosts() const
+QStringList AccountStore::tokenHosts() const
 {
     QStringList h;
     for (const Account &a : m_accounts)
-        if (!h.contains(a.host, Qt::CaseInsensitive))
+        if (!a.fromGit && !h.contains(a.host, Qt::CaseInsensitive))
             h << a.host;
     return h;
 }
 
-void AccountStore::add(const Account &account, const QString &token, std::function<void(QString)> cb)
+// Hosts whose account the user removed: not connected again on our own.
+static const QString kRemovedHosts = QStringLiteral("accountsRemovedHosts");
+
+QStringList AccountStore::discoverableHosts() const
 {
-    auto *job = new QKeychain::WritePasswordJob(kKeychainService);
-    job->setAutoDelete(true);
-    job->setKey(keychainKey(account));
-    job->setTextData(token);
-    connect(job, &QKeychain::Job::finished, this, [this, account, cb](QKeychain::Job *j) {
-        if (j->error() != QKeychain::NoError) {
-            cb(tr("Could not save the token in the system credential store: %1").arg(j->errorString()));
+    QStringList found{QStringLiteral("github.com"), QStringLiteral("gitlab.com")};
+    static const QRegularExpression urlRe(QStringLiteral("^\\s*url\\s*=\\s*\"?([^\"\\r\\n]+)"), QRegularExpression::MultilineOption);
+    QSettings s;
+    for (const QString &repo : s.value(QStringLiteral("repositories")).toStringList()) {
+        QFile config(repo + QStringLiteral("/.git/config"));
+        if (!config.open(QIODevice::ReadOnly))
+            continue;
+        const QString text = QString::fromUtf8(config.read(1024 * 1024));
+        for (auto it = urlRe.globalMatch(text); it.hasNext();)
+            found << RemoteUrl::parse(it.next().captured(1)).host;
+    }
+    const QStringList removed = s.value(kRemovedHosts).toStringList();
+    QStringList hosts;
+    for (const QString &h : std::as_const(found))
+        // Other servers (Azure DevOps, Bitbucket, …) have another API: never send their sign-in there.
+        if ((h.contains(QLatin1String("github")) || h.contains(QLatin1String("gitlab"))) && !hosts.contains(h)
+            && !removed.contains(h) && !forHost(h))
+            hosts << h;
+    return hosts;
+}
+
+void AccountStore::checkGitSignIn(Account::Kind kind, const QString &host, std::function<void(Account, bool, QString)> cb)
+{
+    readGitSignIn(host, QString(), [kind, host, cb](const GitSignIn &s) {
+        if (s.token.isEmpty()) {
+            cb({}, false, tr("Git has no saved sign-in for %1.").arg(host));
             return;
         }
-        // One account per host: git can only be given one identity for it.
-        for (qsizetype i = m_accounts.size() - 1; i >= 0; --i)
-            if (m_accounts[i].host.compare(account.host, Qt::CaseInsensitive) == 0 && m_accounts[i].id() != account.id())
-                remove(m_accounts[i]);
+        HostingApi::instance().verify(kind, host, s.token, [s, cb](Account a, const QString &err) {
+            a.fromGit = true;
+            a.gitUser = s.user;
+            cb(a, true, err);
+        });
+    });
+}
+
+void AccountStore::addFromGit(Account::Kind kind, const QString &host, std::function<void(QString)> cb)
+{
+    checkGitSignIn(kind, host, [this, cb](const Account &a, bool, const QString &err) {
+        if (err.isEmpty())
+            add(a, QString(), cb);
+        else
+            cb(err);
+    });
+}
+
+void AccountStore::discover(std::function<void(QString)> cb)
+{
+    m_discoverCallbacks.append(std::move(cb));
+    if (m_discoverCallbacks.size() > 1)
+        return; // already looking
+    const QStringList hosts = discoverableHosts();
+    auto left = std::make_shared<qsizetype>(hosts.size() + 1);
+    auto problems = std::make_shared<QStringList>();
+    auto finished = [this, left, problems] {
+        if (--*left > 0)
+            return;
+        const auto callbacks = std::exchange(m_discoverCallbacks, {});
+        for (const auto &callback : callbacks)
+            callback(problems->join(QLatin1Char('\n')));
+    };
+    for (const QString &host : hosts)
+        checkGitSignIn(host.contains(QLatin1String("gitlab")) ? Account::GitLab : Account::GitHub, host,
+                       [this, host, problems, finished](const Account &a, bool found, const QString &err) {
+                           if (err.isEmpty() && !forHost(host)) // not connected by hand in the meantime
+                               add(a, QString(), [](const QString &) {});
+                           else if (found && !err.isEmpty())
+                               problems->append(QStringLiteral("%1: %2").arg(host, err));
+                           finished();
+                       });
+    QTimer::singleShot(0, this, finished); // always answer asynchronously
+}
+
+void AccountStore::add(const Account &account, const QString &token, std::function<void(QString)> cb)
+{
+    auto store = [this, account] {
+        // One account per host: git can only be given one identity for it. Also drops the token the app
+        // kept for this account when git's sign-in takes over.
+        const QList<Account> old = m_accounts;
+        for (const Account &a : old)
+            if (a.host.compare(account.host, Qt::CaseInsensitive) == 0
+                && (a.id() != account.id() || (account.fromGit && !a.fromGit)))
+                remove(a);
         bool replaced = false;
         for (Account &a : m_accounts)
             if (a.id() == account.id()) {
@@ -185,7 +317,27 @@ void AccountStore::add(const Account &account, const QString &token, std::functi
         if (!replaced)
             m_accounts.append(account);
         save();
+        QSettings s;
+        QStringList removed = s.value(kRemovedHosts).toStringList();
+        if (removed.removeAll(account.host) > 0)
+            s.setValue(kRemovedHosts, removed);
         emit changed();
+    };
+    if (account.fromGit) {
+        store();
+        cb(QString());
+        return;
+    }
+    auto *job = new QKeychain::WritePasswordJob(kKeychainService);
+    job->setAutoDelete(true);
+    job->setKey(keychainKey(account));
+    job->setTextData(token);
+    connect(job, &QKeychain::Job::finished, this, [store, cb](QKeychain::Job *j) {
+        if (j->error() != QKeychain::NoError) {
+            cb(tr("Could not save the token in the system credential store: %1").arg(j->errorString()));
+            return;
+        }
+        store();
         cb(QString());
     });
     job->start();
@@ -193,10 +345,18 @@ void AccountStore::add(const Account &account, const QString &token, std::functi
 
 void AccountStore::remove(const Account &account)
 {
-    auto *job = new QKeychain::DeletePasswordJob(kKeychainService);
-    job->setAutoDelete(true);
-    job->setKey(keychainKey(account));
-    job->start();
+    if (!account.fromGit) { // git's own sign-in is left alone
+        auto *job = new QKeychain::DeletePasswordJob(kKeychainService);
+        job->setAutoDelete(true);
+        job->setKey(keychainKey(account));
+        job->start();
+    }
+    QSettings s;
+    QStringList removed = s.value(kRemovedHosts).toStringList();
+    if (!removed.contains(account.host)) {
+        removed << account.host;
+        s.setValue(kRemovedHosts, removed);
+    }
     const QString id = account.id();
     m_accounts.erase(std::remove_if(m_accounts.begin(), m_accounts.end(), [&](const Account &a) { return a.id() == id; }),
                      m_accounts.end());
@@ -206,6 +366,12 @@ void AccountStore::remove(const Account &account)
 
 void AccountStore::token(const Account &account, std::function<void(QString, QString)> cb) const
 {
+    if (account.fromGit) {
+        readGitSignIn(account.host, account.gitUser, [cb, host = account.host](const GitSignIn &s) {
+            cb(s.token, s.token.isEmpty() ? tr("Git has no saved sign-in for %1.").arg(host) : QString());
+        });
+        return;
+    }
     auto *job = new QKeychain::ReadPasswordJob(kKeychainService);
     job->setAutoDelete(true);
     job->setKey(keychainKey(account));
@@ -500,7 +666,7 @@ int runAskPass(int argc, char *argv[])
     if (!m.hasMatch() || m.captured(1).compare(QLatin1String("https"), Qt::CaseInsensitive) != 0)
         return 1; // only ever hand a token to https remotes
     const Account *account = AccountStore::instance().forHost(m.captured(2));
-    if (!account)
+    if (!account || account->fromGit) // git's own helper has already been asked
         return 1;
     if (prompt.startsWith(QLatin1String("Username"))) {
         writeOut(account->gitUsername().toUtf8() + '\n');

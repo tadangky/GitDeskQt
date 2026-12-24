@@ -10,6 +10,7 @@
 #include "ui/Widgets.h"
 
 #include <QAction>
+#include <QApplication>
 #include <QCheckBox>
 #include <QDesktopServices>
 #include <QDialog>
@@ -20,6 +21,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
+#include <QPointer>
 #include <QPushButton>
 #include <QToolButton>
 #include <QUrl>
@@ -87,10 +89,12 @@ void MainWindow::syncPrimary()
 {
     switch (m_syncMode) {
     case SyncMode::AddRemote:
-        if (!AccountStore::instance().accounts().isEmpty())
-            publishToHosting();
-        else
-            addRemote();
+        withAccounts([this] {
+            if (!AccountStore::instance().accounts().isEmpty())
+                publishToHosting();
+            else
+                addRemote();
+        });
         break;
     case SyncMode::Publish:
     case SyncMode::Push: push(); break;
@@ -232,10 +236,37 @@ void MainWindow::addRemote()
     runOp(tr("Adding remote %1").arg(name), m_repo, {QStringLiteral("remote"), QStringLiteral("add"), name, url});
 }
 
+void MainWindow::withAccounts(std::function<void()> then)
+{
+    if (!AccountStore::instance().accounts().isEmpty()) {
+        then();
+        return;
+    }
+    if (m_findingAccounts)
+        return;
+    m_findingAccounts = true;
+    QApplication::setOverrideCursor(Qt::BusyCursor);
+    QPointer<MainWindow> self(this);
+    const QString repo = m_repo;
+    AccountStore::instance().discover([self, repo, then](const QString &) {
+        QApplication::restoreOverrideCursor();
+        if (!self)
+            return;
+        self->m_findingAccounts = false;
+        if (repo == self->m_repo)
+            then();
+    });
+}
+
 void MainWindow::publishToHosting()
 {
     if (m_repo.isEmpty())
         return;
+    withAccounts([this] { publishWithAccount(); });
+}
+
+void MainWindow::publishWithAccount()
+{
     if (AccountStore::instance().accounts().isEmpty()) {
         if (QMessageBox::question(this, tr("Publish repository"),
                                   tr("No GitHub or GitLab account is connected yet.\n\nConnect one now?"))

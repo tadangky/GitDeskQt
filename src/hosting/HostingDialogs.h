@@ -21,7 +21,9 @@ public:
 private:
     void reload();
     QListWidget *m_list = nullptr;
+    QLabel *m_status = nullptr;
     QPushButton *m_remove = nullptr;
+    bool m_searching = false;
 };
 
 class AddAccountDialog : public QDialog

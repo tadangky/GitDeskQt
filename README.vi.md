@@ -118,8 +118,10 @@ Cài đặt, git config và HOME được chuyển sang thư mục tạm; không
 - **Cherry-pick từ History**: hiển thị nhánh khác trong danh sách, chọn commit rồi chuột phải
 - **Xem trước khi push**: hiện các commit và thay đổi sắp được push (tắt ở Repository → Show commits before pushing)
 - Theme Sáng / Tối / Theo hệ thống (View → Theme), thanh tiêu đề Windows đổi màu theo
-- **Tài khoản GitHub / GitLab** (File → Accounts…), kể cả GitHub Enterprise / GitLab tự host, kết nối bằng
-  personal access token. Token chỉ được lưu trong kho mật khẩu của hệ điều hành (Windows Credential Manager,
+- **Tài khoản GitHub / GitLab** (File → Accounts…), kể cả GitHub Enterprise / GitLab tự host.
+  Đăng nhập mà git đã lưu (ví dụ qua Git Credential Manager) được tự nhận cho github.com, gitlab.com và các server
+  GitHub / GitLab của những repo trong danh sách. Với server khác, thêm tài khoản và để trống ô token.
+  Cũng có thể kết nối bằng personal access token. Token nhập tay chỉ được lưu trong kho mật khẩu của hệ điều hành (Windows Credential Manager,
   Secret Service / KWallet, macOS Keychain) qua QtKeychain và được dùng cho clone / fetch / pull / push qua HTTPS
   tới host đó. Có tài khoản thì chọn được repo để clone, publish repo local (tạo repo trên server, thêm `origin`,
   push), mở repo trên trình duyệt (Ctrl+Shift+G) và tạo pull / merge request cho branch hiện tại (Ctrl+R).
@@ -139,7 +141,7 @@ File → Open app settings folder mở thư mục này. Đặt biến môi trư�
 ## Hạn chế
 
 - Pull / merge request được tạo và review trên trình duyệt; chưa có danh sách PR trong app.
-- Host chưa kết nối tài khoản thì dùng credential helper của git (Git Credential Manager, SSH key…).
+- Host không có token nhập trong app thì dùng credential helper của git (Git Credential Manager, SSH key…).
 - Chưa tách được một commit; đoạn có merge commit thì không đổi thứ tự, sửa hoặc bỏ commit được.
 - Chọn từng dòng chỉ dùng cho file bị sửa (không áp dụng cho file mới, file bị xóa, file đổi tên) và không dùng khi đang merge.
 - Màu cú pháp do một bộ quét nhỏ có sẵn trong app (comment, chuỗi, số, từ khóa), không phân tích cú pháp đầy đủ. Annotate và
@@ -150,6 +152,8 @@ File → Open app settings folder mở thư mục này. Đặt biến môi trư�
 - Token không bao giờ nằm trong file settings, biến môi trường hay dòng lệnh. Khi git cần đăng nhập vào host đã
   kết nối, git chạy chính file exe này làm `GIT_ASKPASS`; nó đọc token từ kho mật khẩu và chỉ trả lời cho URL
   `https://` đúng host đó.
+- Đăng nhập do git lưu được hỏi lại từ credential helper của git mỗi lần cần và không bị sao chép; file settings
+  chỉ giữ tên tài khoản. Xóa tài khoản này trong app không xóa đăng nhập của git.
 - Gọi API chỉ tới `https://<host của tài khoản>` và không đi theo redirect sang host khác.
 - Mở file script / file chạy được trong repo sẽ hỏi xác nhận trước.
 - Như mọi git client, mở một repo là chạy git trong đó: chỉ thêm thư mục bạn tin tưởng

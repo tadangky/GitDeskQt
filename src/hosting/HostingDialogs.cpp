@@ -55,13 +55,17 @@ AccountsDialog::AccountsDialog(QWidget *parent)
     setWindowTitle(tr("Accounts"));
     resize(480, 340);
     auto *v = new QVBoxLayout(this);
-    auto *intro = new QLabel(tr("Connect GitHub or GitLab (also self-hosted) with a personal access token. "
-                                "The token is kept in the system credential store and is used for clone, "
-                                "fetch, pull and push over HTTPS to that host."));
+    auto *intro = new QLabel(tr("Sign-ins that git has already saved (for example with Git Credential Manager) "
+                                "are used automatically. You can also connect GitHub or GitLab, including "
+                                "self-hosted servers, with a personal access token; it is kept in the system "
+                                "credential store and used for clone, fetch, pull and push over HTTPS."));
     intro->setWordWrap(true);
     v->addWidget(intro);
     m_list = new QListWidget;
     v->addWidget(m_list, 1);
+    m_status = statusLabel();
+    m_status->hide();
+    v->addWidget(m_status);
 
     auto *row = new QHBoxLayout;
     auto *addGh = new QPushButton(tr("Add GitHub account…"));
@@ -85,30 +89,45 @@ AccountsDialog::AccountsDialog(QWidget *parent)
         const Account *a = accountById(it->data(Qt::UserRole).toString());
         if (!a)
             return;
-        if (QMessageBox::question(this, tr("Remove account"),
-                                  tr("Remove %1 and delete its token from this computer?\n\n"
-                                     "To revoke the token itself, delete it in your %2 settings.")
-                                      .arg(a->displayName(), a->kindName()))
-            == QMessageBox::Yes)
-            AccountStore::instance().remove(*a);
+        const Account account = *a;
+        const QString question = account.fromGit
+                                     ? tr("Remove %1 from this app?\n\nThe sign-in saved by git is kept, and git still uses it.")
+                                           .arg(account.displayName())
+                                     : tr("Remove %1 and delete its token from this computer?\n\n"
+                                          "To revoke the token itself, delete it in your %2 settings.")
+                                           .arg(account.displayName(), account.kindName());
+        if (QMessageBox::question(this, tr("Remove account"), question) == QMessageBox::Yes)
+            AccountStore::instance().remove(account);
     });
     connect(m_list, &QListWidget::currentRowChanged, this, [this](int row) { m_remove->setEnabled(row >= 0); });
     connect(&AccountStore::instance(), &AccountStore::changed, this, &AccountsDialog::reload);
+    m_searching = true;
     reload();
+    QPointer<AccountsDialog> self(this);
+    AccountStore::instance().discover([self](const QString &problems) {
+        if (!self)
+            return;
+        self->m_searching = false;
+        self->m_status->setText(problems);
+        self->m_status->setVisible(!problems.isEmpty());
+        if (AccountStore::instance().accounts().isEmpty())
+            self->reload();
+    });
 }
 
 void AccountsDialog::reload()
 {
     m_list->clear();
     for (const Account &a : AccountStore::instance().accounts()) {
-        auto *it = new QListWidgetItem(QStringLiteral("%1   %2%3")
+        auto *it = new QListWidgetItem(QStringLiteral("%1   %2%3%4")
                                            .arg(a.kindName(), a.displayName(),
-                                                a.name.isEmpty() ? QString() : QStringLiteral("  (%1)").arg(a.name)));
+                                                a.name.isEmpty() ? QString() : QStringLiteral("  (%1)").arg(a.name),
+                                                a.fromGit ? QStringLiteral("  · ") + tr("saved by git") : QString()));
         it->setData(Qt::UserRole, a.id());
         m_list->addItem(it);
     }
     if (m_list->count() == 0) {
-        auto *it = new QListWidgetItem(tr("No accounts yet"));
+        auto *it = new QListWidgetItem(m_searching ? tr("Looking for sign-ins saved by git…") : tr("No accounts yet"));
         it->setFlags(Qt::NoItemFlags);
         m_list->addItem(it);
     }
@@ -140,6 +159,8 @@ AddAccountDialog::AddAccountDialog(Account::Kind kind, QWidget *parent)
                                      "<a href=\"#\">Create a token…</a>")
                                 : tr("Needed scopes: <b>api</b>, <b>read_user</b>, <b>write_repository</b>. "
                                      "<a href=\"#\">Create a token…</a>"));
+    help->setText(help->text() + QStringLiteral("<br>")
+                  + tr("Leave the token empty to use the sign-in git has saved for this server."));
     help->setTextFormat(Qt::RichText);
     help->setWordWrap(true);
     connect(help, &QLabel::linkActivated, this, [this] {
@@ -181,12 +202,20 @@ void AddAccountDialog::accept()
         return;
     }
     const QString token = m_token->text().trimmed();
+    QPointer<AddAccountDialog> self(this);
     if (token.isEmpty()) {
-        m_status->setText(tr("Paste the personal access token."));
+        setBusy(true, tr("Checking the sign-in saved by git…"));
+        AccountStore::instance().addFromGit(m_kind, host, [self](const QString &err) {
+            if (!self)
+                return;
+            if (!err.isEmpty())
+                self->setBusy(false, err);
+            else
+                self->QDialog::accept();
+        });
         return;
     }
     setBusy(true, tr("Checking the token…"));
-    QPointer<AddAccountDialog> self(this);
     HostingApi::instance().verify(m_kind, host, token, [self, token](const Account &a, const QString &err) {
         if (!self)
             return;
@@ -234,10 +263,19 @@ RepoPickerDialog::RepoPickerDialog(QWidget *parent)
     connect(m_filter, &QLineEdit::textChanged, this, &RepoPickerDialog::applyFilter);
     connect(m_list, &QListWidget::itemDoubleClicked, this, &RepoPickerDialog::accept);
 
-    if (m_account->count() == 0)
-        m_status->setText(tr("No accounts connected. Use File → Accounts… first."));
-    else
+    if (m_account->count() > 0) {
         loadAccount();
+        return;
+    }
+    m_status->setText(tr("Looking for sign-ins saved by git…"));
+    QPointer<RepoPickerDialog> self(this);
+    AccountStore::instance().discover([self](const QString &problems) {
+        if (!self)
+            return;
+        fillAccounts(self->m_account); // selecting the first one loads its repositories
+        if (self->m_account->count() == 0)
+            self->m_status->setText(problems.isEmpty() ? tr("No accounts connected. Use File → Accounts… first.") : problems);
+    });
 }
 
 void RepoPickerDialog::loadAccount()

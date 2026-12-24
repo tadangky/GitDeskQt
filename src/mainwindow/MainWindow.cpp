@@ -96,9 +96,9 @@ MainWindow::MainWindow(const QString &initialRepo, bool restoreLast, QWidget *pa
     allWindows().append(this);
     if (allWindows().size() == 1) // the theme is application-wide: apply it once
         Theme::apply(static_cast<Theme::Mode>(QSettings().value(QStringLiteral("theme"), 0).toInt()));
-    GitRunner::setCredentialHosts(AccountStore::instance().hosts());
+    GitRunner::setCredentialHosts(AccountStore::instance().tokenHosts());
     connect(&AccountStore::instance(), &AccountStore::changed, this,
-            [] { GitRunner::setCredentialHosts(AccountStore::instance().hosts()); });
+            [] { GitRunner::setCredentialHosts(AccountStore::instance().tokenHosts()); });
 
     setupActions();
     setupMenus();

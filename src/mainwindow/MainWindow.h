@@ -242,6 +242,9 @@ private:
     void showError(const QString &title, const QString &text);
     void editGitConfig(bool global);
     void publishToHosting();
+    // Runs `then` once accounts are known: with none connected, sign-ins saved by git are looked up first.
+    void withAccounts(std::function<void()> then);
+    void publishWithAccount();
     void openRemoteInBrowser(bool pullRequest);
     QString remoteName() const;
     QString absPath(const QString &relPath) const;
@@ -362,6 +365,7 @@ private:
     QString m_branch;         // empty when detached
     QStringList m_localBranches;
     QStringList m_remotes;
+    bool m_findingAccounts = false;
     bool m_hasHead = true;
     QString m_headSha;
     bool m_hasUpstream = false;

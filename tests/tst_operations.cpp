@@ -18,6 +18,8 @@
 #include "dialogs/GitConfigDialog.h"
 #include "git/GitRunner.h"
 #include "git/Patch.h"
+#include "hosting/Hosting.h"
+#include "hosting/HostingDialogs.h"
 #include "mainwindow/MainWindow.h"
 #include "dialogs/MergeEditor.h"
 #include "ui/Theme.h"
@@ -37,6 +39,8 @@
 #include <QListWidget>
 #include <QMenu>
 #include <QMessageBox>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
 #include <QPlainTextEdit>
 #include <QProcess>
 #include <QPushButton>
@@ -45,6 +49,8 @@
 #include <QSettings>
 #include <QStyleFactory>
 #include <QTabWidget>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QTextBlock>
 #include <QTimer>
@@ -147,6 +153,7 @@ private slots:
     void patchOfChanges();
     void patchOfCommits();
     void patchParsing();
+    void signInSavedByGit();
     void noClippedTextInDialogs();
 
 private:
@@ -886,6 +893,7 @@ void OperationsTest::dialogsAndWindowLayout()
         qobject_cast<QDialog *>(w)->reject();
     });
     m_w->publishToHosting();
+    QTRY_VERIFY_WITH_TIMEOUT(m_expected.isEmpty(), 30000); // git's saved sign-ins are looked up first
     QVERIFY(waitIdle());
 
     // Main window: both tabs, light and dark.
@@ -2902,6 +2910,129 @@ void OperationsTest::patchParsing()
     QCOMPARE(PatchInfo::decodeHeader(QStringLiteral("a =?UTF-8?q?b=20=E1=BA=BF?= =?utf-8?B?Yw==?= d")), QStringLiteral("a b ếc d"));
     QCOMPARE(PatchInfo::fileName(QStringLiteral("Fix: a/b \"c\"…")), QStringLiteral("Fix-a-b-c.patch"));
     QCOMPARE(PatchInfo::fileName(QStringLiteral("///")), QStringLiteral("changes.patch"));
+}
+
+// Sends every API call to a local server, which answers /user for one token only.
+class FakeHosting : public QNetworkAccessManager
+{
+public:
+    FakeHosting()
+    {
+        m_server.listen(QHostAddress::LocalHost);
+        connect(&m_server, &QTcpServer::newConnection, this, [this] {
+            QTcpSocket *s = m_server.nextPendingConnection();
+            connect(s, &QTcpSocket::disconnected, s, &QObject::deleteLater);
+            connect(s, &QTcpSocket::readyRead, s, [s] {
+                const QByteArray request = s->property("request").toByteArray() + s->readAll();
+                s->setProperty("request", request);
+                if (!request.contains("\r\n\r\n"))
+                    return;
+                const bool ok = request.toLower().contains("authorization: bearer fake-1\r\n");
+                const QByteArray body = ok ? "{\"username\":\"tester\",\"name\":\"Test\"}" : "{}";
+                s->write((ok ? "HTTP/1.1 200 OK" : "HTTP/1.1 401 Unauthorized") + QByteArray("\r\nConnection: close\r\nContent-Length: ")
+                         + QByteArray::number(body.size()) + "\r\n\r\n" + body);
+                s->disconnectFromHost();
+            });
+        });
+    }
+    QStringList urls;
+
+protected:
+    QNetworkReply *createRequest(Operation op, const QNetworkRequest &request, QIODevice *data) override
+    {
+        urls << request.url().toString();
+        QNetworkRequest local(request);
+        local.setUrl(QUrl(QStringLiteral("http://127.0.0.1:%1/").arg(m_server.serverPort())));
+        return QNetworkAccessManager::createRequest(op, local, data);
+    }
+
+private:
+    QTcpServer m_server;
+};
+
+void OperationsTest::signInSavedByGit()
+{
+    // A credential helper that knows a GitLab server (used by the open repository), one with a revoked
+    // token and one that is neither GitHub nor GitLab.
+    const QString config = m_tmp.path() + QStringLiteral("/gitconfig");
+    QFile f(config);
+    QVERIFY(f.open(QIODevice::ReadOnly));
+    const QByteArray before = f.readAll();
+    f.close();
+    auto writeConfig = [&](const QByteArray &data) {
+        QFile out(config);
+        return out.open(QIODevice::WriteOnly) && out.write(data) == data.size();
+    };
+    auto helper = [](const QByteArray &host, const QByteArray &token) {
+        return "[credential \"https://" + host + "\"]\n\thelper = \"!f() { echo username=oauth2; echo password=" + token + "; }; f\"\n";
+    };
+    FakeHosting net;
+    HostingApi::instance().setNetwork(&net);
+    AccountStore &store = AccountStore::instance();
+    const auto restore = qScopeGuard([&] {
+        for (const Account &a : store.accounts())
+            store.remove(a);
+        HostingApi::instance().setNetwork(new QNetworkAccessManager(&HostingApi::instance()));
+        writeConfig(before);
+    });
+    QVERIFY(writeConfig(before + helper("gitlab.example.test", "fake-1") + helper("gitlab-old.example.test", "fake-2")
+                        + helper("dev.example.test", "fake-1")));
+    for (const char *host : {"gitlab.example.test", "gitlab-old.example.test", "dev.example.test"})
+        git(m_repo, {QStringLiteral("remote"), QStringLiteral("add"), QString::fromLatin1(host).section(QLatin1Char('.'), 0, 0),
+                     QStringLiteral("https://%1/a/b.git").arg(QLatin1String(host))});
+    QSettings().setValue(QStringLiteral("repositories"), QStringList{m_repo});
+    QVERIFY(store.accounts().isEmpty());
+
+    // Publishing finds the sign-in and does not ask to connect an account.
+    QString title;
+    int choices = 0;
+    expect(QStringLiteral("publish dialog"), [&](QWidget *w) {
+        title = QString::fromLatin1(w->metaObject()->className());
+        if (const auto *c = w->findChild<QComboBox *>())
+            choices = c->count();
+        qobject_cast<QDialog *>(w)->reject();
+    });
+    m_w->m_remotes.clear();
+    m_w->publishToHosting();
+    QTRY_VERIFY_WITH_TIMEOUT(m_expected.isEmpty(), 30000);
+    QCOMPARE(title, QStringLiteral("PublishDialog"));
+    QCOMPARE(choices, 1);
+    QCOMPARE(store.accounts().size(), 1);
+    const Account account = store.accounts().first();
+    QCOMPARE(account.displayName(), QStringLiteral("tester @ gitlab.example.test"));
+    QVERIFY(account.fromGit);
+    QVERIFY(store.tokenHosts().isEmpty()); // git keeps using its own helper
+    QVERIFY(!net.urls.join(QLatin1Char(' ')).contains(QStringLiteral("dev.example.test")));
+
+    // The token is read from git each time and is not in the settings.
+    QString token;
+    store.token(account, [&](const QString &t, const QString &) { token = t; });
+    QTRY_COMPARE_WITH_TIMEOUT(token, QStringLiteral("fake-1"), 30000);
+    QSettings().sync();
+    QFile settings(QSettings().fileName());
+    QVERIFY(settings.open(QIODevice::ReadOnly));
+    QVERIFY(!settings.readAll().contains("fake-1"));
+
+    // The Accounts window lists it and names the sign-in that did not work.
+    expect(QStringLiteral("accounts"), rejectDialog());
+    m_w->m_actAccounts->trigger();
+    QString problems;
+    bool done = false;
+    store.discover([&](const QString &p) { problems = p; done = true; });
+    QTRY_VERIFY_WITH_TIMEOUT(done, 30000);
+    QVERIFY2(problems.startsWith(QStringLiteral("gitlab-old.example.test: ")), qPrintable(problems));
+
+    // A removed account stays removed until it is added by hand, with an empty token.
+    store.remove(account);
+    done = false;
+    store.discover([&](const QString &) { done = true; });
+    QTRY_VERIFY_WITH_TIMEOUT(done, 30000);
+    QVERIFY(store.accounts().isEmpty());
+    AddAccountDialog dlg(Account::GitLab);
+    dlg.findChildren<QLineEdit *>().first()->setText(QStringLiteral("gitlab.example.test"));
+    dlg.accept();
+    QTRY_COMPARE_WITH_TIMEOUT(dlg.result(), int(QDialog::Accepted), 30000);
+    QCOMPARE(store.accounts().size(), 1);
 }
 
 void OperationsTest::noClippedTextInDialogs()

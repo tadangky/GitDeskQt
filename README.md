@@ -124,7 +124,9 @@ Settings, git config and HOME are redirected to a temporary folder; nothing of y
 - Light, dark or system theme (View → Theme); the Windows title bar follows the theme
 - Refreshes automatically when the window regains focus or you change tabs (F5 to refresh manually)
 - **GitHub / GitLab accounts** (File → Accounts…), including self-hosted GitHub Enterprise / GitLab,
-  connected with a personal access token. The token is stored only in the system credential store
+  Sign-ins that git has already saved (for example with Git Credential Manager) are found automatically for
+  github.com, gitlab.com and the GitHub / GitLab servers of your listed repositories. For another server, add the
+  account and leave the token empty. You can also connect with a personal access token. The token is stored only in the system credential store
   (Windows Credential Manager, Secret Service / KWallet, macOS Keychain) via QtKeychain and is used for
   clone / fetch / pull / push over HTTPS to that host. With an account you can pick a repository to clone,
   publish a local repository (creates it on the server, adds `origin`, pushes), open the repository in the
@@ -144,7 +146,7 @@ File → Open app settings folder opens it. Set `GITDESK_CONFIG_DIR` to use anot
 ## Limitations
 
 - Pull / merge requests are created and reviewed in the browser; there is no in-app PR list yet.
-- Hosts without a connected account use git's own credential helper (Git Credential Manager, an SSH key, …).
+- Hosts without a token entered in the app use git's own credential helper (Git Credential Manager, an SSH key, …).
 - Commits cannot be split, and a range that contains a merge commit cannot be reordered, edited or dropped.
 - Line picking works for modified files only (not new, deleted or renamed files) and not during a merge.
 - Syntax colors come from a small built-in scanner (comments, strings, numbers, keywords), not a parser. Annotate and the
@@ -155,6 +157,8 @@ File → Open app settings folder opens it. Set `GITDESK_CONFIG_DIR` to use anot
 - Tokens never go into the settings file, environment variables or command lines. When git needs credentials
   for a connected host it runs this executable as `GIT_ASKPASS`; it reads the token from the credential store
   and answers only for `https://` URLs of exactly that host.
+- A sign-in saved by git is asked from git's credential helper each time it is needed and is not copied;
+  the settings file only holds the account name. Removing such an account does not delete git's sign-in.
 - API calls go only to `https://<account host>`, and redirects to other hosts are not followed.
 - Opening a script or executable from a repository asks for confirmation first.
 - Like any git client, opening a repository runs git in it: only add folders you trust

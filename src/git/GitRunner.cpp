@@ -127,13 +127,14 @@ QProcess *GitRunner::run(const QString &workDir,
                          Callback cb,
                          const QByteArray &stdinData,
                          bool reportProgress,
-                         const QHash<QString, QString> &env)
+                         const QHash<QString, QString> &env,
+                         bool ownHelpers)
 {
     auto *p = new QProcess(this);
     p->setProgram(QStringLiteral("git"));
     QStringList full{QStringLiteral("-c"), QStringLiteral("core.quotepath=false"),
                      QStringLiteral("-c"), QStringLiteral("color.ui=false")};
-    for (const QString &host : std::as_const(s_credentialHosts)) {
+    for (const QString &host : ownHelpers ? QStringList() : s_credentialHosts) {
         // An empty helper resets the helper list for this host only; git then asks GIT_ASKPASS.
         full << QStringLiteral("-c") << QStringLiteral("credential.https://%1.helper=").arg(host);
     }
