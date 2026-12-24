@@ -115,6 +115,8 @@ private slots:
     void stashManager();
     void renameBranchOnRemote();
     void deleteBranchOnRemote();
+    void deleteBranchFromPicker();
+    void pickerShowsLocalAndRemoteBranches();
     void discardSelectedLines();
     void diffOptions();
     void wrapLongLines();
@@ -232,7 +234,7 @@ void OperationsTest::initTestCase()
     f.setPointSizeF(9.5);
     QApplication::setFont(f);
 #endif
-    QSettings().setValue(QStringLiteral("theme"), 1); // light
+    QSettings().setValue(QStringLiteral("theme"), qEnvironmentVariableIsSet("GITDESK_TEST_DARK") ? 2 : 1); // for the screenshots
     QSettings().setValue(QStringLiteral("reviewPush"), false); // its own test turns it on
 
     m_shots = qEnvironmentVariable("GITDESK_TEST_SHOTS", root + QStringLiteral("/shots"));
@@ -1114,6 +1116,100 @@ void OperationsTest::renameBranchOnRemote()
     QCOMPARE(m_w->m_branch, QStringLiteral("feat-renamed"));
     QVERIFY(git(m_remote, {QStringLiteral("branch"), QStringLiteral("--list"), QStringLiteral("feat-renamed")}).contains(QStringLiteral("feat-renamed")));
     QCOMPARE(git(m_repo, {QStringLiteral("rev-parse"), QStringLiteral("--abbrev-ref"), QStringLiteral("@{u}")}), QStringLiteral("origin/feat-renamed"));
+}
+
+void OperationsTest::deleteBranchFromPicker()
+{
+    for (const char *b : {"aaa", "old-work", "zzz"})
+        git(m_repo, {QStringLiteral("branch"), QString::fromLatin1(b)});
+    m_w->refresh();
+    QVERIFY(waitIdle());
+    QTRY_VERIFY_WITH_TIMEOUT(m_w->m_localBranches.contains(QStringLiteral("old-work")), 5000);
+
+    // Right-clicks a row of the open picker.
+    auto rightClick = [](const QString &branch) {
+        return [branch](QWidget *w) {
+            auto *list = w->findChild<QListWidget *>();
+            QVERIFY(list);
+            const QList<QListWidgetItem *> rows = list->findItems(branch, Qt::MatchExactly);
+            QCOMPARE(rows.size(), 1);
+            emit list->customContextMenuRequested(list->visualItemRect(rows.first()).center());
+        };
+    };
+
+    // The branch in use cannot be deleted.
+    expect(QStringLiteral("branch picker"), rightClick(QStringLiteral("main")));
+    expect(QStringLiteral("menu of the current branch"), [this](QWidget *w) {
+        auto *menu = qobject_cast<QMenu *>(w);
+        QVERIFY(menu);
+        QVERIFY(!menu->actions().last()->isEnabled());
+        menu->close();
+        m_w->m_branchPopup->hide();
+    });
+    m_w->showBranchPopup();
+    QTRY_VERIFY_WITH_TIMEOUT(m_expected.isEmpty(), 10000);
+    QVERIFY(waitIdle());
+
+    // Any other one: the dialog starts on the branch that was clicked.
+    m_w->m_branchPopup->setProperty("tst_seen", false); // the same popup is shown again
+    expect(QStringLiteral("branch picker"), rightClick(QStringLiteral("old-work")));
+    expect(QStringLiteral("branch menu"), triggerMenu(QStringLiteral("Delete branch…")));
+    expect(QStringLiteral("delete branch dialog"), [](QWidget *w) {
+        auto *combo = w->findChild<QComboBox *>();
+        QVERIFY(combo);
+        QCOMPARE(combo->currentText(), QStringLiteral("old-work"));
+        qobject_cast<QDialog *>(w)->accept();
+    });
+    m_w->showBranchPopup();
+    QTRY_VERIFY_WITH_TIMEOUT(m_expected.isEmpty(), 10000);
+    QVERIFY(waitIdle());
+    QCOMPARE(git(m_repo, {QStringLiteral("branch"), QStringLiteral("--format=%(refname:short)")}).split(QLatin1Char('\n')),
+             QStringList({QStringLiteral("aaa"), QStringLiteral("main"), QStringLiteral("zzz")}));
+}
+
+void OperationsTest::pickerShowsLocalAndRemoteBranches()
+{
+    // On the remote only (one with a slash in its name), on this computer only, and tracking a deleted branch.
+    git(m_peer, {QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), QStringLiteral("HEAD:refs/heads/feature/login"),
+                 QStringLiteral("HEAD:refs/heads/gone")});
+    git(m_repo, {QStringLiteral("fetch"), QStringLiteral("-q")});
+    git(m_repo, {QStringLiteral("branch"), QStringLiteral("draft")});
+    git(m_repo, {QStringLiteral("branch"), QStringLiteral("--track"), QStringLiteral("gone"), QStringLiteral("origin/gone")});
+    git(m_repo, {QStringLiteral("update-ref"), QStringLiteral("-d"), QStringLiteral("refs/remotes/origin/gone")});
+    m_w->refresh();
+    QVERIFY(waitIdle());
+    QTRY_VERIFY_WITH_TIMEOUT(m_w->m_localBranches.contains(QStringLiteral("draft")), 5000);
+
+    auto rows = [](QWidget *popup) { // visible rows as "text|note"
+        QStringList out;
+        auto *list = popup->findChild<QListWidget *>();
+        for (int i = 0; i < list->count(); ++i)
+            if (!list->item(i)->isHidden())
+                out << list->item(i)->text() + QLatin1Char('|') + list->item(i)->data(Qt::UserRole + 1).toString();
+        return out;
+    };
+    expect(QStringLiteral("branch picker"), [this, rows](QWidget *w) {
+        QCOMPARE(rows(w), QStringList({QStringLiteral("Local branches|"), QStringLiteral("draft|local only"), QStringLiteral("gone|not on origin"),
+                                       QStringLiteral("main|origin/main"), QStringLiteral("Remote branches|"),
+                                       QStringLiteral("origin/feature/login|")}));
+        auto *list = w->findChild<QListWidget *>();
+        QCOMPARE(list->currentItem()->text(), QStringLiteral("main"));
+        QCOMPARE(list->verticalScrollBar()->maximum(), 0); // a short list fits: its first group title stays in view
+        auto *filter = w->findChild<QLineEdit *>();
+        QTest::keyClick(filter, Qt::Key_Down); // over the group title
+        QCOMPARE(list->currentItem()->text(), QStringLiteral("origin/feature/login"));
+        filter->setText(QStringLiteral("login")); // a group without matches goes away with its title
+        QCOMPARE(rows(w), QStringList({QStringLiteral("Remote branches|"), QStringLiteral("origin/feature/login|")}));
+        QTest::keyClick(filter, Qt::Key_Return);
+    });
+    m_w->showBranchPopup();
+    QTRY_VERIFY_WITH_TIMEOUT(m_expected.isEmpty(), 10000);
+    QVERIFY(waitIdle());
+    // Picking a remote branch makes a local one that tracks it.
+    QTRY_COMPARE_WITH_TIMEOUT(m_w->m_branch, QStringLiteral("feature/login"), 10000);
+    QCOMPARE(git(m_repo, {QStringLiteral("rev-parse"), QStringLiteral("--abbrev-ref"), QStringLiteral("@{upstream}")}),
+             QStringLiteral("origin/feature/login"));
+    QVERIFY(waitIdle());
 }
 
 void OperationsTest::deleteBranchOnRemote()

@@ -139,6 +139,40 @@ void HeaderButton::paintEvent(QPaintEvent *)
 
 // ──────────────────────────────── PopupList ────────────────────────────────
 
+namespace {
+enum PopupRoles { PopupNoteRole = Qt::UserRole + 1, PopupHeaderRole, PopupCurrentRole };
+
+// A normal row plus a muted note on the right; the text is shortened to leave room for it.
+class PopupItemDelegate : public QStyledItemDelegate
+{
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+    void paint(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &idx) const override
+    {
+        const QString note = idx.data(PopupNoteRole).toString();
+        if (note.isEmpty()) {
+            QStyledItemDelegate::paint(p, option, idx);
+            return;
+        }
+        QStyleOptionViewItem opt = option;
+        initStyleOption(&opt, idx);
+        const QStyle *style = opt.widget ? opt.widget->style() : QApplication::style();
+        const QRect area = style->subElementRect(QStyle::SE_ItemViewItemText, &opt, opt.widget).adjusted(0, 0, -12, 0);
+        const QFontMetrics noteFm(option.font), textFm(opt.font);
+        constexpr int kGap = 12;
+        const QString shownNote = noteFm.elidedText(note, Qt::ElideMiddle, area.width() * 2 / 5);
+        const int noteWidth = noteFm.horizontalAdvance(shownNote);
+        opt.text = textFm.elidedText(opt.text, Qt::ElideMiddle, area.width() - noteWidth - kGap);
+        style->drawControl(QStyle::CE_ItemViewItem, &opt, p, opt.widget);
+        p->save();
+        p->setFont(option.font);
+        p->setPen(Theme::colors().muted);
+        p->drawText(area, Qt::AlignRight | Qt::AlignVCenter, shownNote);
+        p->restore();
+    }
+};
+} // namespace
+
 PopupList::PopupList(const QString &title, QWidget *parent)
     : QFrame(parent, Qt::Popup)
 {
@@ -157,6 +191,8 @@ PopupList::PopupList(const QString &title, QWidget *parent)
     m_list->setUniformItemSizes(true);
     m_list->setTextElideMode(Qt::ElideMiddle);
     m_list->setIconSize(QSize(16, 16));
+    m_list->setItemDelegate(new PopupItemDelegate(m_list));
+    m_list->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     m_footer = new QVBoxLayout;
     m_footer->setSpacing(6);
 
@@ -169,6 +205,11 @@ PopupList::PopupList(const QString &title, QWidget *parent)
     connect(m_filter, &QLineEdit::textChanged, this, &PopupList::applyFilter);
     connect(m_list, &QListWidget::itemClicked, this, [this](QListWidgetItem *it) { activateRow(m_list->row(it)); });
     connect(m_list, &QListWidget::itemActivated, this, [this](QListWidgetItem *it) { activateRow(m_list->row(it)); });
+    m_list->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_list, &QWidget::customContextMenuRequested, this, [this](const QPoint &pos) {
+        if (const QListWidgetItem *it = m_list->itemAt(pos); it && !it->data(PopupHeaderRole).toBool())
+            emit itemMenuRequested(it->data(Qt::UserRole).toString(), m_list->viewport()->mapToGlobal(pos));
+    });
 }
 
 void PopupList::paintEvent(QPaintEvent *)
@@ -188,11 +229,22 @@ void PopupList::setItems(const QList<Item> &items)
         auto *it = new QListWidgetItem(i.text, m_list);
         it->setData(Qt::UserRole, i.data);
         it->setToolTip(i.tooltip);
-        if (i.current) {
+        it->setData(PopupNoteRole, i.note);
+        it->setData(PopupHeaderRole, i.header);
+        it->setData(PopupCurrentRole, i.current);
+        if (i.header) {
+            QFont f = it->font();
+            f.setWeight(QFont::DemiBold);
+            it->setFont(f);
+            it->setForeground(c.muted);
+            it->setFlags(Qt::NoItemFlags);
+        } else if (i.current) {
             QFont f = it->font();
             f.setBold(true);
             it->setFont(f);
             it->setIcon(Icons::get(Icons::Check, c.accent));
+        } else if (i.icon) {
+            it->setIcon(Icons::get(*i.icon, c.muted));
         } else {
             QPixmap empty(16, 16);
             empty.fill(Qt::transparent);
@@ -217,8 +269,11 @@ void PopupList::popup(QWidget *anchor)
     m_filter->clear();
     applyFilter();
     const int rows = qBound(4, m_list->count(), 12);
-    const int rowH = m_list->sizeHintForRow(0) > 0 ? m_list->sizeHintForRow(0) : 30;
-    m_list->setFixedHeight(rows * rowH + 6);
+    ensurePolished(); // the style sheet sets the row padding; before the first show it is not applied yet
+    m_list->ensurePolished();
+    m_list->doItemsLayout();
+    const int rowH = m_list->count() > 0 ? qMax(m_list->visualItemRect(m_list->item(0)).height(), m_list->sizeHintForRow(0)) : 30;
+    m_list->setFixedHeight(rows * rowH + 10); // the style sheet pads the list by 8: less would make a list that fits scroll
     const int w = qMax(anchor->width() + 60, 340);
     resize(w, sizeHint().height());
 
@@ -231,7 +286,7 @@ void PopupList::popup(QWidget *anchor)
     show();
     m_filter->setFocus();
     for (int i = 0; i < m_list->count(); ++i)
-        if (m_list->item(i)->font().bold()) {
+        if (m_list->item(i)->data(PopupCurrentRole).toBool()) {
             m_list->setCurrentRow(i);
             m_list->scrollToItem(m_list->item(i), QAbstractItemView::PositionAtCenter);
         }
@@ -241,10 +296,18 @@ void PopupList::applyFilter()
 {
     const QString f = m_filter->text().trimmed();
     int firstVisible = -1;
+    QListWidgetItem *header = nullptr;
     for (int i = 0; i < m_list->count(); ++i) {
         QListWidgetItem *it = m_list->item(i);
+        if (it->data(PopupHeaderRole).toBool()) {
+            header = it;
+            header->setHidden(true); // until a row below it matches
+            continue;
+        }
         const bool show = f.isEmpty() || it->text().contains(f, Qt::CaseInsensitive);
         it->setHidden(!show);
+        if (show && header)
+            header->setHidden(false);
         if (show && firstVisible < 0)
             firstVisible = i;
     }
@@ -255,7 +318,7 @@ void PopupList::applyFilter()
 void PopupList::activateRow(int row)
 {
     QListWidgetItem *it = m_list->item(row);
-    if (!it || it->isHidden())
+    if (!it || it->isHidden() || it->data(PopupHeaderRole).toBool())
         return;
     const QString data = it->data(Qt::UserRole).toString();
     hide();

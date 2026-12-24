@@ -95,6 +95,13 @@ void paint(QPainter &p, Icons::Kind k)
         p.drawEllipse(QRectF(24, 12, 16, 40));
         p.drawLine(QPointF(12, 32), QPointF(52, 32));
         break;
+    case Icons::Trash:
+        p.drawLine(QPointF(12, 18), QPointF(52, 18));
+        p.drawPolyline(QPolygonF({QPointF(25, 18), QPointF(25, 10), QPointF(39, 10), QPointF(39, 18)}));
+        p.drawPolyline(QPolygonF({QPointF(17, 18), QPointF(20, 55), QPointF(44, 55), QPointF(47, 18)}));
+        p.drawLine(QPointF(27, 28), QPointF(28, 45));
+        p.drawLine(QPointF(37, 28), QPointF(36, 45));
+        break;
     }
 }
 

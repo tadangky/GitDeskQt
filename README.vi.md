@@ -65,8 +65,10 @@ Cài đặt, git config và HOME được chuyển sang thư mục tạm; không
 
 ## Tính năng
 
-- Thanh trên cùng: chọn repository / branch (popup có ô lọc), nút đồng bộ thông minh
-  (Add remote / Publish branch / Pull ↓n / Push ↑n / Fetch, kèm "Last fetched …")
+- Thanh trên cùng: chọn repository / branch (popup có ô lọc), nút đồng bộ thông minh. Popup branch chia hai nhóm:
+  branch local (kèm branch remote đang theo dõi, hoặc "local only") và branch remote chưa có ở máy; chọn branch
+  remote sẽ tạo branch local tương ứng.
+  Nút đồng bộ hiện việc cần làm tiếp: Add remote / Publish branch / Pull ↓n / Push ↑n / Fetch, kèm "Last fetched …"
 - Tab **Changes**: file thay đổi kèm checkbox, commit chỉ những file được chọn (Ctrl+Enter),
   discard (file mới vào Trash/Recycle Bin), thêm vào .gitignore
 - Tab **History**: 500 commit gần nhất, xem file và diff từng commit, copy SHA, revert, tạo branch từ commit
@@ -76,7 +78,8 @@ Cài đặt, git config và HOME được chuyển sang thư mục tạm; không
   trong dòng. Khung diff có số dòng cũ/mới và tổng số dòng +/−.
   **Wrap long lines** (nút Options trên đầu khung diff, menu View, hoặc Alt+Z) tự xuống dòng để thấy hết dòng dài,
   dùng được ở cả hai chế độ.
-- Branch: chuyển, tạo, xóa, merge, checkout branch remote; stash / pop
+- Branch: chuyển, tạo, xóa, merge, checkout branch remote; stash / pop. Để xóa branch local: mở popup chọn branch rồi
+  chuột phải vào branch, hoặc dùng **Delete branch…** trong popup hay menu Branch (không xóa được branch đang đứng)
 - **Checkout một commit**: History → chuột phải → Check out this commit… đưa file về đúng commit đó, không nằm trên branch
   nào. Chọn branch ở phía trên để quay lại; nếu đã commit thêm, app nhắc tạo branch trước khi rời đi
 - **Xem file theo thư mục** (nút thư mục phía trên danh sách, hoặc View → Group files by folder): cây thư mục

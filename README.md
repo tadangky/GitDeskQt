@@ -66,8 +66,10 @@ Settings, git config and HOME are redirected to a temporary folder; nothing of y
 
 ## Features
 
-- Top bar: repository and branch pickers (popups with a filter box) and a smart sync button
-  (Add remote / Publish branch / Pull ↓n / Push ↑n / Fetch, with "Last fetched …")
+- Top bar: repository and branch pickers (popups with a filter box) and a smart sync button.
+  The branch picker lists local branches, each with the remote branch it tracks (or "local only"), then the remote
+  branches you do not have yet; picking one of those checks it out as a local branch.
+  The sync button shows what to do next: Add remote / Publish branch / Pull ↓n / Push ↑n / Fetch, with "Last fetched …"
 - **Changes** tab: changed files with checkboxes; commit only the checked files (Ctrl+Enter);
   discard (new files go to the Trash / Recycle Bin); add to .gitignore
 - **History** tab: the latest 500 commits with their files and diffs; copy SHA, revert, create a branch from a commit.
@@ -76,7 +78,8 @@ Settings, git config and HOME are redirected to a temporary folder; nothing of y
   Split view pairs removed and added lines and highlights the part of the line that changed.
   The diff pane shows old and new line numbers and +/− counts.
   **Wrap long lines** (Options in the diff header, View menu, or Alt+Z) shows long lines in full, in both views.
-- Branches: switch, create, delete, merge, check out a remote branch; stash / pop
+- Branches: switch, create, delete, merge, check out a remote branch; stash / pop. To delete a local branch, open the
+  branch picker and right-click it, or use **Delete branch…** there or in the Branch menu (not for the current branch)
 - **Check out a commit**: History → right-click → Check out this commit… puts your files at that commit, without a
   branch. Pick a branch at the top to go back; commits made meanwhile are offered a branch before you leave them
 - **Group files by folder** (folder button above the list, or View → Group files by folder): a collapsible tree

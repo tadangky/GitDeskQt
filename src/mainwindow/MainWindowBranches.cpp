@@ -16,11 +16,13 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMenu>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QPushButton>
 #include <QRadioButton>
+#include <QSet>
 #include <QSettings>
 #include <QSplitter>
 #include <QTabWidget>
@@ -34,15 +36,114 @@ QString leftOnMessage(const QString &branch)
 }
 } // namespace
 
+// Local branches first, each with where it is on a remote, then the remote branches no local one tracks.
 void MainWindow::showBranchPopup()
 {
-    QList<PopupList::Item> items;
+    const QString heads = QStringLiteral("refs/heads/"), remotes = QStringLiteral("refs/remotes/");
+    QList<QPair<QString, QString>> locals; // name, upstream ref
+    QStringList remoteRefs;                // "origin/topic"
+    QSet<QString> tracked;
+    for (const QByteArray &line : m_refsKey.split('\n')) {
+        const QStringList f = QString::fromUtf8(line).split(QLatin1Char(' '));
+        if (f[0].startsWith(heads)) {
+            locals.append({f[0].mid(heads.size()), f.value(2)});
+            tracked.insert(f.value(2));
+        } else if (f[0].startsWith(remotes) && !f[0].endsWith(QLatin1String("/HEAD"))) {
+            remoteRefs << f[0].mid(remotes.size());
+        }
+    }
+
+    auto header = [](const QString &text) {
+        PopupList::Item i;
+        i.text = text;
+        i.header = true;
+        return i;
+    };
+    QList<PopupList::Item> items{header(tr("Local branches"))};
     if (!m_branch.isEmpty() && !m_localBranches.contains(m_branch))
-        items.append({m_branch, m_branch, tr("Unborn branch (no commits yet)"), true});
-    for (const QString &b : std::as_const(m_localBranches))
-        items.append({b, b, QString(), b == m_branch});
+        items.append({m_branch, heads + m_branch, tr("Unborn branch (no commits yet)"), true, tr("no commits yet")});
+    for (const auto &[name, upstream] : std::as_const(locals)) {
+        QString note = tr("local only"), tip = tr("%1\nOnly on this computer: not published to a remote").arg(name);
+        if (upstream.startsWith(remotes)) {
+            const QString up = upstream.mid(remotes.size());
+            if (remoteRefs.contains(up)) {
+                note = up;
+                tip = tr("%1\nTracks %2").arg(name, up);
+            } else {
+                note = tr("not on %1").arg(remoteOf(up));
+                tip = tr("%1\nTracks %2, which does not exist (any more)").arg(name, up);
+            }
+        } else if (upstream.startsWith(heads)) {
+            note = upstream.mid(heads.size());
+            tip = tr("%1\nTracks the local branch %2").arg(name, note);
+        }
+        items.append({name, heads + name, tip, name == m_branch, note, Icons::Branch});
+    }
+    bool first = true;
+    for (const QString &ref : std::as_const(remoteRefs)) {
+        if (tracked.contains(remotes + ref))
+            continue;
+        if (first)
+            items.append(header(tr("Remote branches")));
+        first = false;
+        const QString local = ref.mid(remoteOf(ref).size() + 1);
+        items.append({ref, remotes + ref,
+                      m_localBranches.contains(local) ? tr("%1\nSwitches to your local branch %2, which does not track it").arg(ref, local)
+                                                      : tr("%1\nChecks it out as a new local branch %2").arg(ref, local),
+                      false, QString(), Icons::Remote});
+    }
     m_branchPopup->setItems(items);
     m_branchPopup->popup(m_branchButton);
+}
+
+QString MainWindow::remoteOf(const QString &ref) const
+{
+    QString best; // a remote's name may contain slashes
+    for (const QString &r : m_remotes)
+        if (r.size() > best.size() && ref.startsWith(r + QLatin1Char('/')))
+            best = r;
+    return best.isEmpty() ? ref.section(QLatin1Char('/'), 0, 0) : best;
+}
+
+void MainWindow::switchToRef(const QString &ref)
+{
+    if (ref.startsWith(QLatin1String("refs/heads/")))
+        switchBranch(ref.mid(11));
+    else if (ref.startsWith(QLatin1String("refs/remotes/")))
+        checkoutRemoteRef(ref.mid(13));
+}
+
+// Right-click on a branch in the picker.
+void MainWindow::branchContextMenu(const QString &ref, const QPoint &globalPos)
+{
+    QMenu menu(this);
+    if (ref.startsWith(QLatin1String("refs/remotes/"))) {
+        const QString local = ref.mid(14 + remoteOf(ref.mid(13)).size());
+        menu.addAction(m_localBranches.contains(local) ? tr("Switch to local branch %1").arg(local) : tr("Check out as local branch %1").arg(local));
+        if (menu.exec(globalPos)) {
+            m_branchPopup->hide();
+            switchToRef(ref);
+        }
+        return;
+    }
+    const QString name = ref.mid(11);
+    const bool current = name == m_branch;
+    QAction *switchTo = menu.addAction(tr("Switch to this branch"));
+    switchTo->setEnabled(!current);
+    QAction *rename = current ? menu.addAction(tr("Rename branch…")) : nullptr; // renameBranch() works on the current one
+    menu.addSeparator();
+    QAction *remove = menu.addAction(current ? tr("Delete branch… (switch to another one first)") : tr("Delete branch…"));
+    remove->setEnabled(!current && m_localBranches.contains(name));
+    const QAction *chosen = menu.exec(globalPos);
+    if (!chosen)
+        return;
+    m_branchPopup->hide();
+    if (chosen == switchTo)
+        switchBranch(name);
+    else if (chosen == rename)
+        renameBranch();
+    else if (chosen == remove)
+        deleteBranch(name);
 }
 
 void MainWindow::switchBranch(const QString &name)
@@ -256,7 +357,8 @@ void MainWindow::renameBranch()
           });
 }
 
-void MainWindow::deleteBranch()
+// "preselect" is the branch the dialog starts on; it can still be changed there.
+void MainWindow::deleteBranch(const QString &preselect)
 {
     QStringList candidates = m_localBranches;
     candidates.removeAll(m_branch);
@@ -268,7 +370,7 @@ void MainWindow::deleteBranch()
     // Which branches have a counterpart on a remote, to offer deleting it there too.
     m_git->run(repo, {QStringLiteral("for-each-ref"), QStringLiteral("--format=%(refname:short)%1f%(upstream:short)"),
                       QStringLiteral("refs/heads")},
-               [this, repo, candidates](const GitResult &refs) {
+               [this, repo, candidates, preselect](const GitResult &refs) {
                    if (repo != m_repo)
                        return;
                    QHash<QString, QString> upstream;
@@ -284,6 +386,8 @@ void MainWindow::deleteBranch()
                    v->addWidget(new QLabel(tr("Branch to delete:")));
                    auto *combo = new QComboBox;
                    combo->addItems(candidates);
+                   if (candidates.contains(preselect))
+                       combo->setCurrentText(preselect);
                    v->addWidget(combo);
                    auto *onRemote = new QCheckBox;
                    v->addWidget(onRemote);
@@ -391,19 +495,26 @@ void MainWindow::checkoutRemoteBranch()
                    const QString ref = QInputDialog::getItem(this, tr("Checkout remote branch"), tr("Remote branch:"), refs, 0, false, &ok);
                    if (!ok || ref.isEmpty())
                        return;
-                   const QString local = ref.section(QLatin1Char('/'), 1);
-                   if (optionLike(ref) || optionLike(local)) {
-                       showError(tr("Checkout remote branch"), tr("Refusing to use a branch name that starts with \"-\"."));
-                       return;
-                   }
-                   if (m_localBranches.contains(local))
-                       leaveDetachedHead(QStringLiteral("refs/heads/") + local,
-                                         [this, local] { switchWithChanges(local, {QStringLiteral("switch"), local}); });
-                   else
-                       leaveDetachedHead(QStringLiteral("refs/remotes/") + ref, [this, local, ref] {
-                           switchWithChanges(local, {QStringLiteral("switch"), QStringLiteral("--track"), QStringLiteral("-c"), local, ref});
-                       });
+                   checkoutRemoteRef(ref);
                });
+}
+
+// Switches to the local branch of that name, created from the remote one when there is none.
+void MainWindow::checkoutRemoteRef(const QString &ref)
+{
+    const QString local = ref.mid(remoteOf(ref).size() + 1);
+    if (local.isEmpty())
+        return;
+    if (optionLike(ref) || optionLike(local)) {
+        showError(tr("Checkout remote branch"), tr("Refusing to use a branch name that starts with \"-\"."));
+        return;
+    }
+    if (m_localBranches.contains(local))
+        switchBranch(local);
+    else
+        leaveDetachedHead(QStringLiteral("refs/remotes/") + ref, [this, local, ref] {
+            switchWithChanges(local, {QStringLiteral("switch"), QStringLiteral("--track"), QStringLiteral("-c"), local, ref});
+        });
 }
 
 void MainWindow::createTag(const QString &sha)

@@ -10,6 +10,7 @@
 #include <QStyledItemDelegate>
 
 #include <functional>
+#include <optional>
 
 class QLineEdit;
 class QListWidget;
@@ -61,6 +62,9 @@ public:
         QString data;
         QString tooltip;
         bool current = false;
+        QString note = {};                      // muted, on the right
+        std::optional<Icons::Kind> icon = {};   // the current item shows a check mark instead
+        bool header = false;                    // title of a group: cannot be picked, hidden when the filter empties the group
     };
 
     explicit PopupList(const QString &title, QWidget *parent = nullptr);
@@ -71,6 +75,7 @@ public:
 
 signals:
     void activated(const QString &data);
+    void itemMenuRequested(const QString &data, const QPoint &globalPos); // right-click on a row; the popup stays open
 
 protected:
     void paintEvent(QPaintEvent *e) override;

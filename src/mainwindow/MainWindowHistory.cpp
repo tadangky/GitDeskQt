@@ -100,11 +100,24 @@ void MainWindow::showScopePopup()
         return;
     QList<PopupList::Item> items{{tr("Current branch"), QString(), QString(), m_logScope.isEmpty()},
                                  {tr("All branches"), kAllBranches, QString(), m_logScope == kAllBranches}};
-    for (const QByteArray &line : m_refsKey.split('\n')) {
-        const QString ref = QString::fromUtf8(line.left(line.indexOf(' ')));
-        if (ref.startsWith(QLatin1String("refs/heads/")) || (ref.startsWith(QLatin1String("refs/remotes/")) && !ref.endsWith(QLatin1String("/HEAD"))))
-            items.append({shortRef(ref), ref, shortRef(ref), ref == m_logScope});
-    }
+    auto group = [this, &items](const QString &title, const QString &prefix, Icons::Kind icon) {
+        bool first = true;
+        for (const QByteArray &line : m_refsKey.split('\n')) {
+            const QString ref = QString::fromUtf8(line.left(line.indexOf(' ')));
+            if (!ref.startsWith(prefix) || (icon == Icons::Remote && ref.endsWith(QLatin1String("/HEAD"))))
+                continue;
+            if (first) {
+                PopupList::Item header;
+                header.text = title;
+                header.header = true;
+                items.append(header);
+            }
+            first = false;
+            items.append({shortRef(ref), ref, shortRef(ref), ref == m_logScope, QString(), icon});
+        }
+    };
+    group(tr("Local branches"), QStringLiteral("refs/heads/"), Icons::Branch);
+    group(tr("Remote branches"), QStringLiteral("refs/remotes/"), Icons::Remote);
     m_scopePopup->setItems(items);
     m_scopePopup->popup(m_scopeButton);
 }

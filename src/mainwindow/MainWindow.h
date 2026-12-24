@@ -179,7 +179,11 @@ private:
     static QString describeSpecialDiff(const QString &raw);
     void onHistoryRowsMoved();
     void newBranch(const QString &startPoint = {});
-    void deleteBranch();
+    void deleteBranch(const QString &preselect = QString());
+    void branchContextMenu(const QString &ref, const QPoint &globalPos);
+    void switchToRef(const QString &ref); // refs/heads/… or refs/remotes/…
+    void checkoutRemoteRef(const QString &ref); // "origin/topic"
+    QString remoteOf(const QString &ref) const; // "origin" for "origin/topic"
     void renameBranch();
     void mergeBranch(bool squash = false);
     void checkoutRemoteBranch();

@@ -493,7 +493,9 @@ void MainWindow::setupUi()
     m_branchPopup = new PopupList(tr("Branches"), this);
     m_branchPopup->addFooterButton(tr("New branch…"), Icons::Plus, [this] { newBranch(); });
     m_branchPopup->addFooterButton(tr("Checkout remote branch…"), Icons::Remote, [this] { checkoutRemoteBranch(); });
-    connect(m_branchPopup, &PopupList::activated, this, &MainWindow::switchBranch);
+    m_branchPopup->addFooterButton(tr("Delete branch…"), Icons::Trash, [this] { deleteBranch(); });
+    connect(m_branchPopup, &PopupList::activated, this, &MainWindow::switchToRef);
+    connect(m_branchPopup, &PopupList::itemMenuRequested, this, &MainWindow::branchContextMenu);
 
     connect(m_repoButton, &QAbstractButton::clicked, this, &MainWindow::showRepoPopup);
     connect(m_branchButton, &QAbstractButton::clicked, this, &MainWindow::showBranchPopup);
